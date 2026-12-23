@@ -425,22 +425,20 @@ static inline bool read_fastq_file(const std::string& path, std::vector<std::pai
     std::vector<char> buf(65536);
     std::string line, seq;
     bool bad_rec = false;
-    while (!bad_rec && gz_readline(gz, line, buf)) {
+    while (gz_readline(gz, line, buf)) {
         if (line.empty()) continue;
         if (line[0] == '@') {
-            std::string s, q;
-            if (!gz_read_fastq_body(gz, s, q, buf)) { bad_rec = true; break; }
-            if (s.empty()) continue;
-            s = normalize_seq_keep_n(s);
-            if (q.size() != s.size()) q.assign(s.size(), 'I');
-            out.emplace_back(std::move(s), std::move(q));
+            do {
+                if (line.empty()) continue;
+                std::string s, q;
+                if (line[0] != '@' || !gz_read_fastq_body(gz, s, q, buf)) { bad_rec = true; break; }
+                if (s.empty()) continue;
+                s = normalize_seq_keep_n(s);
+                out.emplace_back(std::move(s), std::move(q));
+            } while (gz_readline(gz, line, buf));
+            break;
         } else if (line[0] == '>') {
             // FASTA record (possibly multi-line)
-            if (!seq.empty()) {
-                seq = normalize_seq_keep_n(seq);
-                out.emplace_back(seq, std::string(seq.size(), 'I'));
-                seq.clear();
-            }
             while (gz_readline(gz, line, buf)) {
                 if (line.empty()) continue;
                 if (line[0] == '>') {
@@ -456,7 +454,7 @@ static inline bool read_fastq_file(const std::string& path, std::vector<std::pai
                     seq += line;
                 }
             }
-            if (!seq.empty()) {
+            if (!bad_rec && !seq.empty()) {
                 seq = normalize_seq_keep_n(seq);
                 out.emplace_back(seq, std::string(seq.size(), 'I'));
                 seq.clear();
@@ -464,6 +462,7 @@ static inline bool read_fastq_file(const std::string& path, std::vector<std::pai
             break;
         } else {
             bad_rec = true;
+            break;
         }
     }
     int gz_err = Z_OK;

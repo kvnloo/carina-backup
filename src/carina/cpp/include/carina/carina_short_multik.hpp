@@ -259,7 +259,7 @@ inline bool load_single_seqfile(const std::string& path,
             first_seen = true;
             if (line[0] == '@') is_fastq = true;
             else if (line[0] == '>') is_fastq = false;
-            else { gzclose(gz); return false; }
+            else { bad_rec = true; break; }
         }
         if (is_fastq) {
             if (line[0] != '@' || !carina::gz_read_fastq_body(gz, seq, qual, buf)) { bad_rec = true; break; }

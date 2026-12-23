@@ -52,6 +52,8 @@ static inline void omp_set_num_threads(int) {}
 #endif
 #include <zlib.h>
 
+#include "common.hpp"
+
 namespace carina_short {
 
 namespace detail {
@@ -246,8 +248,9 @@ inline bool load_single_seqfile(const std::string& path,
     if (!gz) return false;
     gzbuffer(gz, 1 << 20);
     std::vector<char> buf(65536);
-    std::string line, seq, plus, qual;
+    std::string line, seq, qual;
 
+    bool bad_rec = false;
     bool first_seen = false;
     bool is_fastq = true;
     while (gz_readline(gz, line, buf)) {
@@ -259,10 +262,7 @@ inline bool load_single_seqfile(const std::string& path,
             else { gzclose(gz); return false; }
         }
         if (is_fastq) {
-            if (line[0] != '@') continue;
-            if (!gz_readline(gz, seq, buf)) break;
-            if (!gz_readline(gz, plus, buf)) break;
-            if (!gz_readline(gz, qual, buf)) break;
+            if (line[0] != '@' || !carina::gz_read_fastq_body(gz, seq, qual, buf)) { bad_rec = true; break; }
             for (char c : seq) bases.push_back(char_to_base(c));
             offsets.push_back(bases.size());
         } else {
@@ -278,6 +278,9 @@ inline bool load_single_seqfile(const std::string& path,
             if (line[0] == '>') {
                 if (in_rec) offsets.push_back(bases.size());
                 in_rec = true;
+            } else if (line[0] == '@') {
+                bad_rec = true; // FASTQ record inside FASTA
+                break;
             } else if (in_rec) {
                 for (char c : line) {
                     if (c != ' ' && c != '\t') bases.push_back(char_to_base(c));
@@ -291,8 +294,8 @@ inline bool load_single_seqfile(const std::string& path,
     gzerror(gz, &gz_err);
     bool eof_ok = (gzeof(gz) != 0) && (gz_err == Z_OK || gz_err == Z_STREAM_END);
     int close_rc = gzclose(gz);
-    if (!eof_ok || close_rc != Z_OK) {
-        std::cerr << "[ERROR] Corrupt or truncated compressed input: " << path << "\n";
+    if (bad_rec || !eof_ok || close_rc != Z_OK) {
+        std::cerr << "[ERROR] Corrupt or truncated input: " << path << "\n";
         return false;
     }
     return true;

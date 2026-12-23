@@ -407,7 +407,7 @@ static inline bool stream_load_packed_reads(
     };
 
     std::vector<char> buf(65536);
-    std::string line, seq, plus, qual;
+    std::string line, seq, qual;
 
     for (const auto& path : paths) {
         if (path.empty()) continue;
@@ -422,9 +422,7 @@ static inline bool stream_load_packed_reads(
         while (carina::gz_readline(gz, line, buf)) {
             if (line.empty()) continue;
             if (line[0] == '@') {
-                if (!carina::gz_readline(gz, seq, buf) ||
-                    !carina::gz_readline(gz, plus, buf) ||
-                    !carina::gz_readline(gz, qual, buf)) {
+                if (!carina::gz_read_fastq_body(gz, seq, qual, buf)) {
                     trunc_rec = true;
                     break;
                 }
@@ -446,6 +444,9 @@ static inline bool stream_load_packed_reads(
                             seq.clear();
                             if (batch_in.size() >= BATCH_SZ) flush_batch();
                         }
+                    } else if (line[0] == '@') {
+                        trunc_rec = true; // FASTQ record inside FASTA
+                        break;
                     } else {
                         seq += line;
                     }
@@ -454,6 +455,9 @@ static inline bool stream_load_packed_reads(
                     batch_in.push_back({std::move(seq), ""});
                     seq.clear();
                 }
+                break;
+            } else {
+                trunc_rec = true;
                 break;
             }
         }

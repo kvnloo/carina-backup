@@ -2,7 +2,7 @@
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/carina/blob/main/paper/CARINA.pdf)
 
-**v0.7.0** · One command assembles PacBio HiFi, Oxford Nanopore, Illumina paired-end, or an unlabeled mix of all three — no technology flags, genome size, or ploidy switch.
+**v0.8.0** · One command assembles PacBio HiFi, Oxford Nanopore, Illumina paired-end, or an unlabeled mix of all three — no technology flags, genome size, or ploidy switch.
 
 https://github.com/user-attachments/assets/3f6a5c64-9938-45e0-8625-1082d69787e5
 
@@ -13,6 +13,33 @@ https://github.com/user-attachments/assets/3f6a5c64-9938-45e0-8625-1082d69787e5
 - **Benchmark provenance — full chr20, chr1, and 3.1-Gb WGS trio rows use target-derived oracle k-mers:** For both CARINA and hifiasm 0.25.0, those `.yak` tables were built from 6× copies of the target T2T-HG002v1.1 haplotype FASTAs, not independent HG003/HG004 parental reads (matched oracle phasing, not independent trio binning).
 - **Scope of unaffected rows & limitations:** Because those tables come from the target haplotypes, they lack parental sequencing error, dropout, and untransmitted alleles, and supply exact target 31-mers in repeats and centromeres. The 5-Mb `chr20:10–15 Mb` trio rows used real HG003/HG004 parental-read `.yak` tables, and all HiFi-only runs are unaffected. Independent HG003/HG004 trio benchmarks are being prepared.
 - **Default in-memory mode crashes on mid-size HiFi sets — use `--external-mem`:** On a 4.98-Gb *Arabidopsis thaliana* HiFi set (`ERR17608907`, 32 threads), default mode segfaults (`SIGSEGV`, signal −11, exit 2) at 1,820.4 s and 106.6 GiB RSS. With `--external-mem` (HiFi only), it completes in 435.2 s at 15.02 GiB RSS (N50 4.90 Mb, QV 38.1). Use `--external-mem` beyond small HiFi genomes.
+
+## What's new in v0.8.0
+
+- **Large ONT gains at matched 8 threads:** on *E. coli* CFT073 ONT, contigs drop from 49 to 38, NGA50 jumps 75% to 1.37 Mb, mismatches drop 42%, indels drop 40%, and adjusted yak QV climbs +2.1 to 35.6. On *L. monocytogenes* ONT, contigs drop 6.1× (67 to 11), adjusted yak QV climbs +12.0 to 48.3, mismatches and indels drop 78% and 69%, runtime drops 2.0×, and RAM drops 2.2× to 10.2 GiB.
+- **2.6–3.0× lower RAM and faster runtime on ultra-deep 675× datasets:** on *V. cholerae* 675× ONT (matched 16 threads), runtime drops 2.65× (3,993 s to 1,505 s) and peak RAM drops 3.02× (65.0 to 21.5 GiB). On *V. cholerae* 675× hybrid, v0.7.0 timed out past 5,000 s at 16 threads, whereas v0.8.0 finishes in 2,154 s at 27.2 GiB RAM (vs 71.5 GiB at 32t for v0.7.0) with 35% fewer contigs and 2.2× fewer misassemblies.
+- **Bit-exact FASTA/FASTQ, shuffle, and reverse-complement invariance:** read-regime estimation now derives error rates strictly from background-debiased solid 21-mer survival rather than FASTQ Phred scores, yielding bit-exact identical assemblies across FASTQ, FASTA, Q30, shuffled reads, and reverse-complemented inputs.
+- **Honest ONT tradeoffs:** on *E. coli* ATCC 25922 ONT (8t), N50 rises 62%, mismatches drop 20%, indels drop 47%, and RAM drops 3.3 GiB, while contigs (139 to 153), duplication (1.392 to 1.644), and misassemblies (23 to 35) rise. On *S. cerevisiae* ONT (8t), N50 rises 6.5%, NGA50 rises 21%, and runtime drops 1.28×, while duplication (1.250 to 1.386) and misassemblies (268 to 274) rise.
+- **Honest ultra-deep *V. cholerae* NGA50 tradeoff:** on 675× *V. cholerae* ONT and hybrid, alignment-broken NGA50 against the distant N16961 strain reference drops (1.01 Mb to 550 kb ONT; 352 kb to 216 kb hybrid) while runtime drops 2.3–2.65× and RAM drops 2.6–3.0×.
+
+| Dataset (matched threads) | Version | Time (s) | RAM (GiB) | Contigs | N50 | NGA50 | Dup | Misasm | MM / 100kb | Indel / 100kb | yak QV_adj |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| *E. coli* CFT073 ONT (8t) | **v0.8.0** | **413** | **6.3** | **38** | 5.23 Mb | **1.37 Mb** | **1.096** | **21** | **34.1** | **49.6** | **35.6** |
+|  | v0.7.0 | 444 | 7.0 | 49 | 5.24 Mb | 780 kb | 1.135 | 29 | 58.3 | 82.3 | 33.5 |
+| *L. monocytogenes* ONT (8t) | **v0.8.0** | **1,264** | **10.2** | **11** | 1.30 Mb | 1.61 Mb | **1.109** | **4** | **1.29** | **2.42** | **48.3** |
+|  | v0.7.0 | 2,542 | 22.6 | 67 | 1.30 Mb | 1.61 Mb | 1.151 | 5 | 5.99 | 7.85 | 36.2 |
+| *K. pneumoniae* HiFi (8t) | **v0.8.0** | 986 | **15.4** | **15** | 5.41 Mb | 120 kb | 1.027 | 83 | 676.4 | **18.9** | **55.3** |
+|  | v0.7.0 | **947** | 16.1 | 17 | 5.41 Mb | 120 kb | 1.027 | 83 | 676.6 | 19.1 | 45.8 |
+| *E. coli* ATCC 25922 ONT (8t) | **v0.8.0** | **2,059** | **17.5** | 153 | **1.70 Mb** | **1.03 Mb** | 1.644 | 35 | **23.6** | **23.5** | **27.9** |
+|  | v0.7.0 | 2,173 | 20.9 | **139** | 1.05 Mb | 827 kb | **1.392** | **23** | 29.5 | 44.8 | 26.2 |
+| *S. cerevisiae* ONT (8t) | **v0.8.0** | **1,988** | **16.1** | 269 | **653 kb** | **245 kb** | 1.386 | 274 | **501.7** | **107.6** | **32.5** |
+|  | v0.7.0 | 2,542 | 17.1 | **266** | 613 kb | 202 kb | **1.250** | **268** | 502.9 | 109.4 | 32.4 |
+| *V. cholerae* 675× ONT (16t) | **v0.8.0** | **1,505** | **21.5** | **1,314** | **43.2 kb** | 550 kb | **2.060** | **117** | 584.9 | **61.7** | — |
+|  | v0.7.0 | 3,993 | 65.0 | 1,438 | 41.3 kb | **1.01 Mb** | 2.247 | 129 | **578.2** | 83.4 | — |
+| *V. cholerae* 675× Hybrid (16t) | **v0.8.0** | **2,154** | **27.2** | **1,673** | **35.3 kb** | 216 kb | **1.813** | **111** | **606.9** | **73.1** | 31.4 |
+|  | v0.7.0 (32t quality; 16t >5,000 s) | >5,000 | 71.5 | 2,582 | 34.5 kb | **352 kb** | 2.220 | 246 | 620.8 | 114.6 | — |
+| *V. cholerae* Illumina (8t) | **v0.8.0** | 129 | **13.1** | 522 | 178.0 kb | 178 kb | 1.001 | 13 | 565.7 | 15.4 | 30.6 |
+|  | v0.7.0 | **122** | 13.2 | 522 | 178.0 kb | 178 kb | 1.001 | 13 | 565.7 | 15.4 | 30.6 |
 
 ## What's new in v0.7.0
 
@@ -58,7 +85,7 @@ print(res.n_contigs, res.n50, res.n_circular, res.regimes_detected)
 
 ## How it works
 
-1. **Read regimes.** A Gaussian mixture over read length and mean quality, chosen by BIC, separates unlabeled technologies without platform tags.
+1. **Read regimes.** A Gaussian mixture over read length and background-debiased solid 21-mer survival, chosen by BIC, separates unlabeled technologies without platform tags or FASTQ quality scores.
 2. **Short reads.** A Poisson-tail null sets the k-mer floor; reads are corrected by local relative coverage, then a multi-k de Bruijn graph is simplified and gap-closed with read pairs.
 3. **Long-read correction.** Two rounds of windowed POA with a per-regime Beta-Binomial error model, strand-concordance tests, and scale-free removal of corrupted outlier reads.
 4. **Ploidy and phasing.** MDL flags chimeras, Bethe-Hessian eigenvalues give local ploidy (1–6), and Potts belief propagation phases reads on a bidirected string graph that is unzipped and polished.
@@ -69,7 +96,7 @@ An optional CUDA eigensolver lives in `carina.gpu_bethe`.
 
 ## Benchmarks
 
-In-memory runs carry forward v0.5.1 (including PR #2 and PR #3). Synthetic tests ran at 16t x86_64 CPU; real, blind, and WGS runs used 32t x86_64 CPU (16t for 5-Mb) against hifiasm v0.25.0-r726, Flye v2.9.7-b1802, SPAdes v4.3.0, and MEGAHIT v1.2.9 (`benchmarks/`).
+Historical baseline tables below reflect v0.5.1–v0.7.0 runs and predate the v0.8.0 ONT and hybrid improvements summarized above. Synthetic tests ran at 16t x86_64 CPU; real, blind, and WGS runs used 32t x86_64 CPU (16t for 5-Mb) against hifiasm v0.25.0-r726, Flye v2.9.7-b1802, SPAdes v4.3.0, and MEGAHIT v1.2.9 (`benchmarks/`).
 
 ### Synthetic stress suite (14 tests, 16t x86_64 CPU)
 
@@ -212,7 +239,10 @@ CARINA exposes zero tuning knobs on its CLI or Python API. These fixed internal 
 
 | Constant | File | Value | Role |
 |---|---|---|---|
-| EM regime cap | `em_regime.hpp` | M ∈ [1, 4] | BIC Gaussian mixture bound on (log L, mean Q) |
+| EM regime cap & solid 21-mer Bloom | `em_regime.hpp`, `carina_ext_store.hpp` | M ∈ [1, 4], 2 × 2²⁸ bitsets, k = 21 | Sequence-only BIC Gaussian mixture over (log L, debiased f_solid) |
+| Pre-EC backbone saturation | `carina_ec_poa.hpp` | K_CAP = 120, K_HALF = 60, W = 1,500 RLE bp, excess mass > 1/3, (W >> shift) ≥ 8 | Compacts > 120× deep loci/plasmids while leaving standalone unsaturated genomes and high-Gbp corpora untouched |
+| Per-contig polishing cap | `carina_ec_poa.hpp` | 80× per contig (min 64 kb), fast-path `tot_rd_bp > min_cap_c` | Prevents high-copy plasmids from starving chromosomes during polishing |
+| Diploid triangle-bubble size | `carina_phased_graph.hpp` | `ins_rle >= 150` RLE bp, `arms_phased` (≥ 0.25) | Minimum inserted RLE span required to call a triangle bubble diploid |
 | Short-read null threshold | `carina_short_multik.hpp` | c_null = 2 if λ_null < 0.05, else ⌈λ_null + 6√λ_null + 2⌉; N(≥c) < 100 or mass < 5% | Poisson-tail random-noise abstention |
 | Short-read local EC ratios | `carina_short_multik.hpp` | `loc_weak = max(2, r_med/15)`, `loc_confirm = max(3, r_med/4)` | Local relative-coverage error correction |
 | Tip / bubble / cross-link | `carina_short_multik.hpp` | Tip ≤ 2.5k (max(200, 2.5k) final); bubble ≤ 20% depth or span > μ + 2.5σ; cross-link 8× local ratio | De Bruijn graph simplification |
@@ -247,9 +277,10 @@ CARINA exposes zero tuning knobs on its CLI or Python API. These fixed internal 
 
 - **External-memory scope & contiguity:** `--external-mem` (also selected by `--hap1-yak`/`--hap2-yak` or comma-separated multi-file `--reads`) is validated for HiFi long reads only; pass `--external-mem` explicitly for large single-file HiFi sets and concatenate multi-file ONT runs for the default in-memory engine (BAM with `--external-mem` or multi-file `--reads` exits with code 2). On full 3.1-Gb HG002 Trio WGS, CARINA v0.7.0 beats hifiasm 0.25.0 on runtime (4.74 vs 8.62 h), peak RAM (103.7 vs 118.0 GB), switch error, Hamming error, and alignment splits ≥ 50 kb (0 / 0 vs 24 / 28), and raises overall QV_adj to 58.34 / 57.39 (60.63 / 61.59 on contigs ≥ 1 Mb), but still trails on WGS NGA50 (16.60 / 16.52 vs 51.72 / 54.86 Mb) and HiFi-only contiguity (chr20 310 / 235 kb, since proband-only runs do not phase arbitrarily across long homozygous blocks).
 - **In-memory RAM:** 5 Mb bacterial HiFi on the default in-memory engine needs ~10 GiB RAM.
-- **Real ONT:** complete chromosomes on the in-memory engine, but more contigs and lower QV than specialists (*E. coli* R10.4: 49 contigs, QV 31.2 vs Flye's 2 contigs, QV 39.3).
+- **Real ONT:** complete chromosomes on the in-memory engine (*E. coli* CFT073 R10.4 improves to 38 contigs and adjusted yak QV 35.6 in v0.8.0), but still more fragmented than specialist ONT assemblers like Flye (2 contigs).
 - **Real HiFi:** trails hifiasm on diploid yeast (N50 433.2 kb vs 468.9 kb; yak QV 49.0 vs 57.4).
 - **Phasing:** in-memory trio needs a long-read proband and ~6×/hap parents, and trails hifiasm on switch rate; experimental single-parent duo mode can lose or duplicate sequence.
+- **Multi-copy identical repeats:** on simulated 700 kb circular genomes with seven identical 5.5 kb repeats at 60× and 1% error, both v0.7.0 and v0.8.0 truncated 28–71% of the genome on 2 of 36 random seeds while reporting a closed circle.
 
 Every measured edge case is listed in [CHANGELOG.md](CHANGELOG.md#known-limitations-in-detail).
 
@@ -259,7 +290,7 @@ Every measured edge case is listed in [CHANGELOG.md](CHANGELOG.md#known-limitati
 @software{tarashansky2026carina,
   author  = {Tarashansky, Alexander},
   title   = {CARINA: Zero-Tuning Haplotype-Resolved De Novo Genome Assembler},
-  version = {0.7.0},
+  version = {0.8.0},
   year    = {2026},
   url     = {https://github.com/openevidence/carina}
 }

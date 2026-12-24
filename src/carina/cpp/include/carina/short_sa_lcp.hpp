@@ -112,11 +112,11 @@ static inline ShortSuperReadResult compress_short_reads_sa_lcp(
         std::sort(table.begin(), table.end());
 
         // Build hash map key -> (begin, end) in sorted table for O(1) lookup
-        std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> seed_index;
+        std::unordered_map<uint64_t, std::pair<size_t, size_t>> seed_index;
         seed_index.reserve(table.size() / 2 + 1024);
-        for (uint32_t i = 0; i < (uint32_t)table.size(); ) {
-            uint32_t j = i + 1;
-            while (j < (uint32_t)table.size() && table[j].key == table[i].key) ++j;
+        for (size_t i = 0; i < table.size(); ) {
+            size_t j = i + 1;
+            while (j < table.size() && table[j].key == table[i].key) ++j;
             seed_index[table[i].key] = {i, j};
             i = j;
         }
@@ -153,9 +153,9 @@ static inline ShortSuperReadResult compress_short_reads_sa_lcp(
                 uint64_t k = encode_kmer64(Q, p, seed_w);
                 auto it = seed_index.find(k);
                 if (it == seed_index.end()) continue;
-                uint32_t b = it->second.first, e = it->second.second;
+                size_t b = it->second.first, e = it->second.second;
                 if (e - b > 300) continue; // skip extreme repeat seeds during error correction
-                for (uint32_t idx = b; idx < e; ++idx) {
+                for (size_t idx = b; idx < e; ++idx) {
                     uint32_t rd = table[idx].read_dir;
                     if ((int)(rd >> 1) == i) continue;
                     int16_t off = (int16_t)(p - (int)table[idx].pos);
@@ -168,7 +168,7 @@ static inline ShortSuperReadResult compress_short_reads_sa_lcp(
                 uint64_t k = encode_kmer64(Q, p, seed_w);
                 auto it = seed_index.find(k);
                 if (it != seed_index.end() && it->second.second - it->second.first <= 300) {
-                    for (uint32_t idx = it->second.first; idx < it->second.second; ++idx) {
+                    for (size_t idx = it->second.first; idx < it->second.second; ++idx) {
                         uint32_t rd = table[idx].read_dir;
                         if ((int)(rd >> 1) == i) continue;
                         cands.push_back({rd, (int16_t)(p - (int)table[idx].pos)});

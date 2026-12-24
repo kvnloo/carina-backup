@@ -586,15 +586,30 @@ int main(int argc, char** argv) {
                   << " mat_thr=[" << hapmer_idx.mat_thr.c_min << "," << hapmer_idx.mat_thr.c_max << "]\n";
     }
 
-    // Separate short & long indices in hybrid inputs
+    // Separate short & long indices strictly by geometric EM regime (is_short = mean_len < 1.8 * randstrobe_span;
+    // zero error-rate cutoff!) and log any < 400 bp long-regime fragments below overlap length explicitly.
     std::vector<int> short_idx, long_idx;
+    size_t n_below_ovl = 0;
     for (int i = 0; i < (int)raw_reads.size(); ++i) {
-        if (raw_mix.regimes[raw_reads[i].regime].is_short) short_idx.push_back(i);
-        else long_idx.push_back(i);
+        const auto& rp = raw_mix.regimes[raw_reads[i].regime];
+        if (rp.is_short) {
+            short_idx.push_back(i);
+        } else if (raw_reads[i].seq.size() >= 400) {
+            long_idx.push_back(i);
+        } else {
+            ++n_below_ovl;
+        }
+    }
+    if (n_below_ovl > 0) {
+        std::cerr << "[CARINA] Skipped " << n_below_ovl
+                  << " short fragments (< 400 bp) below long-read overlap length\n";
     }
 
-    // Stage B: 2-Round Haplotype-Aware Windowed POA Read Error Correction on a working copy
-    std::vector<RawRead> ec_reads = raw_reads;
+    // Stage B: 2-Round Haplotype-Aware Windowed POA Read Error Correction on a working copy of ONLY long_idx
+    // (Avoids copying millions of short Illumina reads in hybrid inputs, and prunes saturated ultra-deep raw_reads before Stage C!)
+    std::vector<RawRead> ec_reads;
+    ec_reads.reserve(long_idx.size());
+    for (int ri : long_idx) ec_reads.push_back(raw_reads[ri]);
     RegimeMixture ec_mix = raw_mix;
     EcStats ec_st = correct_long_reads_poa(ec_reads, ec_mix, n_threads);
     std::cerr << "[CARINA] Read EC (" << std::setprecision(2) << elapsed() << "s): corrected="
@@ -605,41 +620,67 @@ int main(int argc, char** argv) {
     std::vector<MateHyperedge> mate_edges;
     double est_ins_mean = 400.0, est_ins_std = 80.0;
 
+    const size_t orig_n_raw = raw_reads.size();
     if (!short_idx.empty()) {
         auto sr = compress_short_reads_sa_lcp(raw_reads, short_idx, raw_mix, n_threads);
         est_ins_mean = sr.est_insert_mean;
         est_ins_std = sr.est_insert_std;
+        int short_reg = raw_reads[short_idx[0]].regime;
+        for (int idx_s : short_idx) {
+            int rg = raw_reads[idx_s].regime;
+            if (raw_mix.regimes[rg].eps_base < raw_mix.regimes[short_reg].eps_base) short_reg = rg;
+        }
         for (auto& st : sr.super_reads) {
-            st.regime = raw_reads[short_idx[0]].regime;
+            st.regime = short_reg;
+            if (!long_idx.empty() && st.seq.size() >= 400) {
+                RawRead pr;
+                pr.seq = st.seq;
+                pr.regime = short_reg;
+                pr.h = st.h;
+                pr.flipped_canon = st.flipped_canon;
+                raw_reads.push_back(std::move(pr));
+            }
             templates.push_back(std::move(st));
         }
         mate_edges = std::move(sr.mate_edges);
     }
 
-    {
-        std::vector<int> kept_long;
-        kept_long.reserve(long_idx.size());
-        for (int ri : long_idx) if (ec_reads[ri].seq.size() >= 400) kept_long.push_back(ri);
-        if (!kept_long.empty()) long_idx.swap(kept_long);
+    std::vector<int> kept_ec;
+    kept_ec.reserve(ec_reads.size());
+    for (int k = 0; k < (int)ec_reads.size(); ++k) {
+        if (ec_reads[k].seq.size() >= 400) kept_ec.push_back(k);
+    }
+    // Always compact raw_reads uniformly to retained long reads + appended hybrid Illumina super-reads
+    // before Stage C overlaps (zero 50% retention discontinuity; raw <= 300 bp short reads are already compressed)!
+    if (!kept_ec.empty()) {
+        std::vector<uint8_t> keep_raw(raw_reads.size(), 0);
+        for (int k : kept_ec) keep_raw[long_idx[k]] = 1;
+        for (size_t i = orig_n_raw; i < raw_reads.size(); ++i) keep_raw[i] = 1;
+        std::vector<RawRead> pruned_raw;
+        pruned_raw.reserve((raw_reads.size() - orig_n_raw) + kept_ec.size());
+        for (size_t i = 0; i < raw_reads.size(); ++i) {
+            if (keep_raw[i]) pruned_raw.push_back(std::move(raw_reads[i]));
+        }
+        raw_reads.swap(pruned_raw);
     }
     size_t base_id = templates.size();
-    templates.resize(base_id + long_idx.size());
+    templates.resize(base_id + kept_ec.size());
     #pragma omp parallel for num_threads(n_threads) schedule(static)
-    for (int k = 0; k < (int)long_idx.size(); ++k) {
-        int ri = long_idx[k];
+    for (int j = 0; j < (int)kept_ec.size(); ++j) {
+        int k = kept_ec[j];
         Template tm;
-        tm.seq = std::move(ec_reads[ri].seq);
+        tm.seq = std::move(ec_reads[k].seq);
         tm.rle = rle_encode(tm.seq);
-        tm.regime = ec_reads[ri].regime;
+        tm.regime = ec_reads[k].regime;
         tm.err_rate = std::min(ec_mix.regimes[tm.regime].eps_base, 0.005);
         tm.rle_err_rate = std::min(ec_mix.regimes[tm.regime].eps_rle, 0.004);
         tm.hp_sigma = ec_mix.regimes[tm.regime].hp_sigma;
         tm.weight = 1.0;
         tm.support_reads = 1;
         tm.is_superread = false;
-        tm.flipped_canon = ec_reads[ri].flipped_canon;
-        tm.h = ec_reads[ri].h;
-        templates[base_id + k] = std::move(tm);
+        tm.flipped_canon = ec_reads[k].flipped_canon;
+        tm.h = ec_reads[k].h;
+        templates[base_id + j] = std::move(tm);
     }
     ec_reads.clear();
     ec_reads.shrink_to_fit();

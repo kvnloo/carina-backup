@@ -477,41 +477,139 @@ static inline bool stream_load_packed_reads(
     const size_t N = store.size();
     if (N == 0) return true;
 
-    const size_t max_samp = 50000;
-    const size_t step = std::max<size_t>(1, N / max_samp);
-    std::vector<carina::RawRead> samp;
-    samp.reserve(std::min(N, max_samp + 2));
-    for (size_t i = 0; i < N; i += step) {
-        carina::RawRead rr;
-        rr.seq.resize(store.meta[i].len, 'A');
-        rr.mean_q = (double)store.meta[i].mean_q;
-        samp.push_back(std::move(rr));
+    // Stream ALL N reads through fixed 128 MiB 2-hash atomic 21-mer solidity bitsets with exact f_bg debiasing,
+    // then fit on a deterministic count+bp stratified sample and assign ALL N reads in full 2D (log10(L), f_solid)!
+    uint64_t tot_bp = 0;
+    for (size_t i = 0; i < N; ++i) tot_bp += (uint64_t)store.meta[i].len;
+    const uint32_t fmh_shift = carina::em_detail::choose_fmh_shift(tot_bp);
+    const uint64_t fmh_mask = (1ULL << fmh_shift) - 1ULL;
+    const size_t nw = 1ULL << (carina::em_detail::FMH_TABLE_BITS - 6);
+    std::vector<uint64_t> seen1a(nw, 0ULL), seen2a(nw, 0ULL), seen1b(nw, 0ULL), seen2b(nw, 0ULL);
+    #pragma omp parallel num_threads(n_threads)
+    {
+        std::string seq_buf;
+        #pragma omp for schedule(dynamic, 256)
+        for (size_t i = 0; i < N; ++i) {
+            store.decode_seq((uint32_t)i, seq_buf);
+            carina::em_detail::accumulate_seen_seq(seq_buf, fmh_shift, fmh_mask, seen1a, seen2a, seen1b, seen2b);
+        }
     }
-    mix_out = carina::fit_regime_mixture(samp);
+    const double f_bg = carina::em_detail::compute_seen1_bg_rate(seen1a, seen1b);
+    seen1a.clear(); seen1a.shrink_to_fit();
+    seen1b.clear(); seen1b.shrink_to_fit();
+
+    const size_t max_samp = 50000;
+    std::vector<size_t> samp_ids;
+    std::vector<double> s_w;
+    if (N <= max_samp) {
+        samp_ids.resize(N);
+        std::iota(samp_ids.begin(), samp_ids.end(), 0);
+        s_w.assign(N, 1.0);
+    } else {
+        // Order-invariant count + cumulative-bp stratification with canonical hash tie-break & exact Voronoi weights
+        std::vector<size_t> lidx(N);
+        std::iota(lidx.begin(), lidx.end(), 0);
+        std::sort(lidx.begin(), lidx.end(), [&](size_t a, size_t b) {
+            if (store.meta[a].len != store.meta[b].len) return store.meta[a].len < store.meta[b].len;
+            if (store.meta[a].h.h1 != store.meta[b].h.h1) return store.meta[a].h.h1 < store.meta[b].h.h1;
+            if (store.meta[a].h.h2 != store.meta[b].h.h2) return store.meta[a].h.h2 < store.meta[b].h.h2;
+            return a < b;
+        });
+        const size_t half = max_samp / 2;
+        std::vector<size_t> sel;
+        sel.reserve(max_samp + 4);
+        sel.push_back(0);
+        sel.push_back(N - 1);
+        for (size_t s = 0; s < half; ++s) sel.push_back((s * N) / half);
+        std::vector<uint64_t> cbp(N + 1, 0ULL);
+        for (size_t i = 0; i < N; ++i) cbp[i + 1] = cbp[i] + (uint64_t)std::max<uint32_t>(1u, store.meta[lidx[i]].len);
+        uint64_t tot_c = cbp[N];
+        for (size_t s = 0; s < half; ++s) {
+            uint64_t target = (uint64_t)(((unsigned __int128)s * (unsigned __int128)tot_c) / (unsigned __int128)half);
+            auto it = std::upper_bound(cbp.begin() + 1, cbp.end(), target);
+            size_t pos = (size_t)std::clamp<ptrdiff_t>((ptrdiff_t)(it - cbp.begin()) - 1, 0, (ptrdiff_t)N - 1);
+            sel.push_back(pos);
+        }
+        std::sort(sel.begin(), sel.end());
+        sel.erase(std::unique(sel.begin(), sel.end()), sel.end());
+        samp_ids.resize(sel.size());
+        s_w.resize(sel.size(), 1.0);
+        for (size_t k = 0; k < sel.size(); ++k) {
+            samp_ids[k] = lidx[sel[k]];
+            double lo = (k == 0) ? 0.0 : 0.5 * ((double)sel[k - 1] + (double)sel[k]);
+            double hi = (k + 1 == sel.size()) ? (double)N : 0.5 * ((double)sel[k] + (double)sel[k + 1]);
+            s_w[k] = std::max(1.0, hi - lo);
+        }
+    }
+    const size_t Ns = samp_ids.size();
+    std::vector<size_t> s_lens(Ns);
+    std::vector<double> s_x0(Ns), s_x1(Ns);
+    std::vector<uint8_t> s_h1(Ns, 0);
+    #pragma omp parallel num_threads(n_threads)
+    {
+        std::string seq_buf;
+        #pragma omp for schedule(dynamic, 256)
+        for (size_t k = 0; k < Ns; ++k) {
+            size_t i = samp_ids[k];
+            store.decode_seq((uint32_t)i, seq_buf);
+            s_lens[k] = seq_buf.size();
+            s_x0[k] = std::log10(std::max(10.0, (double)s_lens[k]));
+            auto [n_samp, n_sol] = carina::em_detail::score_solid_seq(seq_buf, fmh_shift, fmh_mask, seen2a, seen2b);
+            s_h1[k] = (n_samp > 0) ? 1 : 0;
+            s_x1[k] = carina::em_detail::debias_fsolid(n_samp, n_sol, f_bg);
+        }
+    }
+    std::vector<int> samp_reg;
+    mix_out = carina::em_detail::fit_2d_gmm_bic_from_features(s_lens, s_x0, s_x1, s_h1, samp_reg, &s_w, n_threads);
     if (mix_out.M <= 1) {
         for (size_t i = 0; i < N; ++i) store.meta[i].regime = 0;
         if (!mix_out.regimes.empty()) mix_out.regimes[0].count = (int)std::min<size_t>(N, 2000000000ULL);
     } else {
         std::vector<int64_t> rcnt(mix_out.M, 0);
-        for (size_t i = 0; i < N; ++i) {
-            double ll = std::log10((double)std::max<uint32_t>(1u, store.meta[i].len));
-            double q = (double)store.meta[i].mean_q;
-            int best_m = 0;
-            double best_s = -1e300;
-            for (int m = 0; m < mix_out.M; ++m) {
-                const auto& rp = mix_out.regimes[m];
-                double sl = std::max(0.05, rp.std_log_len);
-                double sq = std::max(1.0, rp.std_q);
-                double dl = (ll - rp.mean_log_len) / sl;
-                double dq = (q - rp.mean_q) / sq;
-                double sc = std::log(std::max(1e-6, rp.pi)) - 0.5 * (dl * dl + dq * dq) - std::log(sl * sq);
-                if (sc > best_s) { best_s = sc; best_m = m; }
+        #pragma omp parallel num_threads(n_threads)
+        {
+            std::string seq_buf;
+            std::vector<int64_t> lcnt(mix_out.M, 0);
+            #pragma omp for schedule(dynamic, 256)
+            for (size_t i = 0; i < N; ++i) {
+                store.decode_seq((uint32_t)i, seq_buf);
+                double ll = std::log10(std::max(10.0, (double)seq_buf.size()));
+                auto [n_samp, n_sol] = carina::em_detail::score_solid_seq(seq_buf, fmh_shift, fmh_mask, seen2a, seen2b);
+                bool h1 = (n_samp > 0);
+                double fs = h1 ? carina::em_detail::debias_fsolid(n_samp, n_sol, f_bg) : 0.0;
+                int best_m = 0;
+                double best_s = -1e300;
+                for (int m = 0; m < mix_out.M; ++m) {
+                    const auto& rp = mix_out.regimes[m];
+                    double v0 = std::max(0.01, rp.std_log_len * rp.std_log_len);
+                    double d0 = ll - rp.mean_log_len;
+                    double sc = std::log(std::max(1e-12, rp.pi)) - 0.5 * (std::log(2.0 * M_PI * v0) + d0 * d0 / v0);
+                    if (h1) {
+                        double v1 = std::max(0.0025, rp.std_fsolid * rp.std_fsolid);
+                        double d1 = fs - rp.mean_fsolid;
+                        sc -= 0.5 * (std::log(2.0 * M_PI * v1) + d1 * d1 / v1);
+                    }
+                    if (sc > best_s) { best_s = sc; best_m = m; }
+                }
+                store.meta[i].regime = (uint8_t)best_m;
+                lcnt[best_m]++;
             }
-            store.meta[i].regime = (uint8_t)best_m;
-            rcnt[best_m]++;
+            #pragma omp critical
+            for (int m = 0; m < mix_out.M; ++m) rcnt[m] += lcnt[m];
         }
+        std::vector<uint64_t> rbp((size_t)mix_out.M, 0ULL);
+        for (size_t i = 0; i < N; ++i) {
+            uint8_t rg = store.meta[i].regime;
+            if (rg < (uint8_t)mix_out.M) rbp[rg] += (uint64_t)store.meta[i].len;
+        }
+        constexpr double STROBE_RAW_SPAN = 4.0 * (9.0 + 18.0 * 3.0) * (4.0 / 3.0);
         for (int m = 0; m < mix_out.M; ++m) {
             mix_out.regimes[m].count = (int)std::min<int64_t>(rcnt[m], 2000000000LL);
+            mix_out.regimes[m].pi = (double)rcnt[m] / (double)std::max<size_t>(1, N);
+            if (rcnt[m] > 0) {
+                mix_out.regimes[m].mean_len = (double)rbp[m] / (double)rcnt[m];
+                mix_out.regimes[m].is_short = (mix_out.regimes[m].mean_len < 1.8 * STROBE_RAW_SPAN);
+            }
         }
     }
     return true;

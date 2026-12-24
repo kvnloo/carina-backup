@@ -498,18 +498,17 @@ static inline std::vector<RawRead> load_canonical_reads(const std::string& fq1, 
     std::vector<TempRead> tmp;
     tmp.reserve(r1.size() + r2.size());
 
-    auto add_one = [&](const std::string& s, const std::string& q, int orig_idx, int pair_idx) {
+    auto add_one = [&](std::string& s, std::string& q, int orig_idx, int pair_idx) {
         std::string sn = normalize_seq_keep_n(s);
+        s.clear(); s.shrink_to_fit();
         std::string rc = revcomp_keep_n(sn);
         bool flip = (rc < sn);
         std::string cs = sanitize_seq(flip ? rc : sn);
-        std::string cq = q;
-        if (flip) std::reverse(cq.begin(), cq.end());
+        q.clear(); q.shrink_to_fit();
         TempRead tr;
-        tr.mean_q = compute_mean_q(cq);
+        tr.mean_q = 20.0;
         tr.h = hash_seq128(cs);
         tr.seq = std::move(cs);
-        tr.qual = std::move(cq);
         tr.orig_idx = orig_idx;
         tr.pair_idx = pair_idx;
         tr.flipped = flip;
@@ -526,6 +525,8 @@ static inline std::vector<RawRead> load_canonical_reads(const std::string& fq1, 
             add_one(r2[i].first, r2[i].second, (int)(2 * i + 1), (int)i);
         }
     }
+    r1.clear(); r1.shrink_to_fit();
+    r2.clear(); r2.shrink_to_fit();
 
     // For paired reads, build canonical sort key that depends only on the pair's unordered canonical sequences
     std::vector<int> order(tmp.size());
@@ -542,8 +543,32 @@ static inline std::vector<RawRead> load_canonical_reads(const std::string& fq1, 
             int mb = (b ^ 1);
             if (!(tmp[ma].h == tmp[mb].h)) return tmp[ma].h < tmp[mb].h;
         }
-        return A.qual < B.qual;
+        return false;
     });
+
+    // Group-theoretic strand-parity tie-break on exact canonical-sequence duplicate runs:
+    // invariant under any input shuffle AND equivariant under global reverse-complement (`allrc`)!
+    size_t tot_flipped = 0;
+    for (const auto& t : tmp) if (t.flipped) ++tot_flipped;
+    const bool global_maj_flip = (tot_flipped * 2 > tmp.size());
+    for (size_t i = 0; i < order.size(); ) {
+        size_t j = i + 1;
+        const auto& A = tmp[order[i]];
+        while (j < order.size() && tmp[order[j]].seq.size() == A.seq.size() &&
+               tmp[order[j]].h == A.h && tmp[order[j]].seq == A.seq &&
+               (!paired || A.pair_idx < 0 || tmp[order[j]].pair_idx < 0 ||
+                tmp[order[j] ^ 1].h == tmp[order[i] ^ 1].h)) ++j;
+        if (j - i > 1) {
+            size_t c_flip = 0;
+            for (size_t k = i; k < j; ++k) if (tmp[order[k]].flipped) ++c_flip;
+            if (c_flip > 0 && c_flip < (j - i)) {
+                bool first_flip = (c_flip * 2 != (j - i)) ? (c_flip * 2 > (j - i)) : global_maj_flip;
+                std::stable_partition(order.begin() + (ptrdiff_t)i, order.begin() + (ptrdiff_t)j,
+                                      [&](int idx) { return tmp[idx].flipped == first_flip; });
+            }
+        }
+        i = j;
+    }
 
     std::vector<int> inv_order(tmp.size());
     for (size_t i = 0; i < order.size(); ++i) inv_order[order[i]] = (int)i;

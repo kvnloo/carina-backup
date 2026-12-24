@@ -1,5 +1,5 @@
 {
-  "hardware": "Modal c-fcff476b (32 CPU cores, 1.2 TiB RAM, 324 GB/process limit), all runs measured via wait4() child rusage",
+  "hardware": "x86_64 cloud node (32 CPU cores, 1.2 TiB RAM, 324 GB/process limit), all runs measured via wait4() child rusage",
   "dataset_provenance": {
     "rung1_ecoli_hifi": "E. coli HiFi (4.7 Mb, real reads)",
     "rung2_chr20": "GIAB HG002 chr20 (66.55 Mb haploid, 2.00 Gb 30x Revio HiFi, 124,835 reads)",

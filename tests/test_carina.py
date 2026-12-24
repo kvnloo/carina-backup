@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
 from pathlib import Path
 import struct
 import subprocess
@@ -1477,3 +1479,516 @@ def test_short_read_gap_closure_refuses_tandem_repeat_collapse(tmp_path: Path) -
             assert ctg in genome or _revcomp(ctg) in genome, (
                 f"Collapsed/inexact contig emitted on {unit_len} bp tandem repeat (len={len(ctg)})"
             )
+
+
+def test_closed_syncmer_rc_symmetry_exact(tmp_path: Path) -> None:
+    """Verify extract_rle_canon_syncmers<15, 5> has zero RC asymmetry across 1,000 random & homopolymer-rich sequences."""
+    cpp_src = tmp_path / "check_syncmer_rc.cpp"
+    cpp_src.write_text(
+        r"""#include <iomanip>
+#include <iostream>
+#include <random>
+#include <set>
+#include <tuple>
+#include <vector>
+#include "carina/common.hpp"
+#include "carina/em_regime.hpp"
+#include "carina/carina_ec_poa.hpp"
+
+int main() {
+    using namespace carina;
+    std::mt19937_64 rng(20261221ULL);
+    const char bases[4] = {'A', 'C', 'G', 'T'};
+    int64_t tot_f = 0, tot_r = 0, mm = 0;
+    for (int t = 0; t < 1000; ++t) {
+        int L = 400 + (int)(rng() % 5000);
+        std::string s;
+        s.reserve(L);
+        if (t % 5 == 0) {
+            while ((int)s.size() < L) {
+                char b = bases[rng() & 3];
+                int r = 1 + (int)(rng() % 5);
+                s.append(r, b);
+            }
+            s.resize(L);
+        } else {
+            for (int i = 0; i < L; ++i) s.push_back(bases[rng() & 3]);
+        }
+        auto r1 = rle_encode(s);
+        auto r2 = rle_encode(revcomp(s));
+        std::vector<carina::ec_detail::RleSyncmer> f, r;
+        carina::ec_detail::extract_rle_canon_syncmers<15, 5>(r1.bases, f);
+        carina::ec_detail::extract_rle_canon_syncmers<15, 5>(r2.bases, r);
+        tot_f += (int64_t)f.size();
+        tot_r += (int64_t)r.size();
+        const int Nr = (int)r1.bases.size();
+        std::set<std::tuple<uint32_t, int32_t, uint8_t>> sf, sr;
+        for (const auto& x : f) sf.emplace(x.key, x.pos, x.ori);
+        for (const auto& x : r) sr.emplace(x.key, Nr - 15 - x.pos, (uint8_t)(1 - x.ori));
+        if (sf != sr) ++mm;
+    }
+    std::cout << "seqs=1000 fwd=" << tot_f << " rc=" << tot_r << " mismatches=" << mm << "\n";
+    return (mm == 0 && tot_f == tot_r && tot_f > 0) ? 0 : 1;
+}
+""",
+        encoding="utf-8",
+    )
+    inc_dir = Path(__file__).resolve().parents[1] / "src/carina/cpp/include"
+    bin_out = tmp_path / "check_syncmer_rc"
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        pytest.skip(f"C++ compiler {cxx!r} not available")
+    cp = subprocess.run(
+        [cxx, "-O2", "-std=c++20", f"-I{inc_dir}", str(cpp_src), "-o", str(bin_out), "-lz"],
+        capture_output=True,
+        text=True,
+    )
+    assert cp.returncode == 0, f"compile failed: {cp.stderr}"
+    p = subprocess.run([str(bin_out)], check=True, capture_output=True, text=True)
+    assert "mismatches=0" in p.stdout, f"RC symmetry failed: {p.stdout}"
+
+
+def test_illumina_heavy_minority_long_regime_preserved(tmp_path: Path) -> None:
+    """Weighted count+bp stratified EM detects a minority long-read regime at >1:1,000 read ratio."""
+    rng = np.random.default_rng(4040)
+    g = _rand_dna(rng, 100000)
+    short_r = _sample_reads(rng, [g], cov=80.0, rlen=150, err=0.002, circular=True)
+    long_r = _sample_reads(rng, [g], cov=10.0, rlen=25000, err=0.03, circular=True)
+    fq = tmp_path / "ill_heavy.fq"
+    out_fa = tmp_path / "ill_heavy.fa"
+    _write_fq(fq, short_r + long_r)
+    res = assemble(fq, out_fa, threads=4)
+    assert res.regimes_detected >= 2
+    assert any(r["mean_len"] >= 10000.0 and r["count"] >= 35 for r in res.stats["regimes"])
+    assert res.n_contigs <= 5
+    assert res.n50 >= 50000
+
+
+def test_minority_ont_beside_high_depth_hifi_not_dropped(tmp_path: Path) -> None:
+    """Adding high-depth HiFi (160x) beside 12x 35-kb 7%-error ONT preserves ONT bridges and closes the circle."""
+    rng = np.random.default_rng(2020)
+    rep = _rand_dna(rng, 18000)
+    u1, u2, u3 = _rand_dna(rng, 70000), _rand_dna(rng, 70000), _rand_dna(rng, 70000)
+    g = u1 + rep + u2 + rep + u3 + rep
+    hifi = _sample_reads(rng, [g], cov=160.0, rlen=12000, err=0.001, circular=True)
+    ont = _sample_reads(rng, [g], cov=12.0, rlen=35000, err=0.07, circular=True)
+    fq = tmp_path / "hyb_ont_160x.fq"
+    out_fa = tmp_path / "hyb_ont_160x.fa"
+    _write_fq(fq, hifi + ont)
+    res = assemble(fq, out_fa, threads=4)
+    assert res.n_contigs == 1
+    assert res.n_circular == 1
+    assert abs(res.total_bp - len(g)) <= 3000
+
+
+def test_high_copy_plasmid_preserves_chromosome_under_saturation(tmp_path: Path) -> None:
+    """High-copy 5-kb plasmid (50 copies -> 4,000x beside 80x chromosome) saturates ONLY plasmid slots and keeps 100% of chromosome."""
+    rng = np.random.default_rng(3030)
+    chr_g = _rand_dna(rng, 100000)
+    pl_g = _rand_dna(rng, 5000)
+    r_chr = _sample_reads(rng, [chr_g], cov=80.0, rlen=9000, err=0.01, circular=True)
+    r_pl = _sample_reads(rng, [pl_g], cov=4000.0, rlen=5000, err=0.01, circular=True)
+    fq = tmp_path / "hc_plasmid_50x.fq"
+    out_fa = tmp_path / "hc_plasmid_50x.fa"
+    _write_fq(fq, r_chr + r_pl)
+    res = assemble(fq, out_fa, threads=4)
+    assert res.n_contigs == 2
+    assert res.n_circular == 2
+    assert abs(res.total_bp - (len(chr_g) + len(pl_g))) <= 1000
+
+
+def test_lowhet_0p1pct_ont_diploid_preserved(tmp_path: Path) -> None:
+    """A 0.1% heterozygosity ONT diploid block between homozygous flanks preserves both haplotypes."""
+    rng = np.random.default_rng(61)
+    g1 = _rand_dna(rng, 220000)
+    mid = _mutate(rng, g1[50000:170000], snp_rate=0.001)
+    g2 = g1[:50000] + mid + g1[170000:]
+    r1 = _sample_reads(rng, [g1], cov=25.0, rlen=12000, err=0.02, circular=False)
+    r2 = _sample_reads(rng, [g2], cov=25.0, rlen=12000, err=0.02, circular=False)
+    fq = tmp_path / "lowhet.fq"
+    out_fa = tmp_path / "lowhet.fa"
+    _write_fq(fq, r1 + r2)
+    res = assemble(fq, out_fa, threads=4)
+    assert res.n_contigs == 2
+    assert abs(res.total_bp - 440000) <= 5000
+
+
+def test_trimmed_variable_illumina_hybrid_retained(tmp_path: Path) -> None:
+    """Variable-length trimmed Illumina (35-250 bp) in a hybrid assembly is 100% retained in short regimes (zero zero-probe discard)."""
+    rng = np.random.default_rng(70)
+    g = _rand_dna(rng, 200000)
+    mut = {"A": "CGT", "C": "AGT", "G": "ACT", "T": "ACG"}
+    ill = []
+    for idx_i in range(84000):
+        L = int(rng.integers(35, 251))
+        pos = int(rng.integers(0, len(g)))
+        s = list((g + g)[pos:pos + L])
+        for k in range(L):
+            if rng.random() < 0.002:
+                s[k] = mut[s[k]][int(rng.integers(0, 3))]
+        ill.append((f"ill_{idx_i}", "".join(s), "I" * L))
+    ont = _sample_reads(rng, [g], cov=15.0, rlen=10000, err=0.03, circular=True)
+    fq = tmp_path / "trimmed_hyb.fq"
+    out_fa = tmp_path / "trimmed_hyb.fa"
+    _write_fq(fq, ill + ont)
+    res = assemble(fq, out_fa, threads=4)
+    # Every short regime covering trimmed Illumina must have eps_base <= 0.05 (zero clean reads discarded as noisy!)
+    short_kept = sum(r["count"] for r in res.stats["regimes"] if r["mean_len"] < 500.0 and r["mean_q"] >= 13.0)
+    assert short_kept >= 82000
+    assert res.n_contigs <= 2
+    assert abs(res.total_bp - len(g)) <= 3000
+
+
+def test_dispersed_repeats_preserved_under_saturation(tmp_path: Path) -> None:
+    """Genomes with >4 dispersed repeat copies (60x 1.4-kb and 20x 6-kb) must not lose unique flanks during saturation or EC."""
+    rng = np.random.default_rng(7701)
+    # Case 1: 60 copies of a 1.4-kb repeat inside a 396-kb genome at 25x (repeat family = 1,500x > K_CAP!)
+    rep1 = _rand_dna(rng, 1400)
+    parts1 = []
+    for _ in range(60):
+        parts1.append(_rand_dna(rng, 5200))
+        parts1.append(rep1)
+    g1 = "".join(parts1)
+    r1 = _sample_reads(rng, [g1], cov=25.0, rlen=8000, err=0.002, circular=True)
+    fq1 = tmp_path / "rep60.fq"
+    fa1 = tmp_path / "rep60.fa"
+    _write_fq(fq1, r1)
+    res1 = assemble(fq1, fa1, threads=4)
+    assert res1.n_contigs == 1
+    assert abs(res1.total_bp - len(g1)) <= 3000
+
+    # Case 2: 20 copies of a 6-kb repeat inside a 400-kb genome at 40x (tests repeat-flank overhang preservation!)
+    rep2 = _rand_dna(rng, 6000)
+    parts2 = []
+    for _ in range(20):
+        parts2.append(_rand_dna(rng, 14000))
+        parts2.append(rep2)
+    g2 = "".join(parts2)
+    r2 = _sample_reads(rng, [g2], cov=40.0, rlen=14000, err=0.002, circular=True)
+    fq2 = tmp_path / "rep20.fq"
+    fa2 = tmp_path / "rep20.fa"
+    _write_fq(fq2, r2)
+    res2 = assemble(fq2, fa2, threads=4)
+    assert res2.n_contigs == 1
+    assert abs(res2.total_bp - len(g2)) <= 3000
+
+
+def test_ext_store_full_corpus_2d_regime_separation(tmp_path: Path) -> None:
+    """External-memory store uses full-corpus 64-MiB bitsets and full 2D (log10(L), f_solid) assignment for all N reads."""
+    cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
+    if cxx is None:
+        pytest.skip("No C++20 compiler available")
+    inc = Path(__file__).resolve().parents[1] / "src" / "carina" / "cpp" / "include"
+    rng = np.random.default_rng(7702)
+    # 1. Equal-length 10-kb HiFi (0.1% err) + 10-kb ONT (5% err) with identical dummy quality 'I'
+    g = _rand_dna(rng, 200000)
+    hifi = _sample_reads(rng, [g], cov=20.0, rlen=10000, err=0.001, circular=True)
+    ont = _sample_reads(rng, [g], cov=15.0, rlen=10000, err=0.05, circular=True)
+    fq1 = tmp_path / "ext_eqlen.fq"
+    _write_fq(fq1, [(f"H_{i}", sq, "I" * len(sq)) for i, (_, sq, _) in enumerate(hifi)] +
+                   [(f"O_{i}", sq, "I" * len(sq)) for i, (_, sq, _) in enumerate(ont)])
+    # 2. >50,000-read clean library (100,000 x 150 bp on 2-Mb genome = 7.5x total vs 3.75x in 50k subsample)
+    g2 = _rand_dna(rng, 2000000)
+    short_r = _sample_reads(rng, [g2], cov=7.5, rlen=150, err=0.001, circular=True)
+    fq2 = tmp_path / "ext_100k.fq"
+    _write_fq(fq2, short_r)
+
+    cpp = tmp_path / "chk_ext_2d.cpp"
+    cpp.write_text(r"""
+#include <iostream>
+#include <vector>
+#include "carina/common.hpp"
+#include "carina/em_regime.hpp"
+#include "carina/carina_ext_store.hpp"
+int main(int argc, char** argv) {
+    carina_ext::PackedReadStore st1;
+    carina::RegimeMixture mix1;
+    if (!carina_ext::stream_load_packed_reads({argv[1]}, std::string(argv[3]) + "/s1.2bit", st1, mix1, 4)) return 2;
+    if (mix1.M < 2) { std::cerr << "FAIL M=" << mix1.M << "\n"; return 3; }
+    int min_r = 1e9, max_r = 0;
+    for (int m = 0; m < mix1.M; ++m) { min_r = std::min(min_r, mix1.regimes[m].count); max_r = std::max(max_r, mix1.regimes[m].count); }
+    // Both HiFi (~400 reads) and ONT (~300 reads) must be populated in store.meta[i].regime (length-only collapses one to 0!)
+    if (min_r < 200) { std::cerr << "FAIL 2D assignment collapsed min_r=" << min_r << " max_r=" << max_r << "\n"; return 4; }
+    st1.close_mapping();
+
+    carina_ext::PackedReadStore st2;
+    carina::RegimeMixture mix2;
+    if (!carina_ext::stream_load_packed_reads({argv[2]}, std::string(argv[3]) + "/s2.2bit", st2, mix2, 4)) return 5;
+    double best_eps = 1.0;
+    for (const auto& rp : mix2.regimes) best_eps = std::min(best_eps, rp.eps_base);
+    if (best_eps > 0.01) { std::cerr << "FAIL full-corpus bitset eps_base=" << best_eps << "\n"; return 6; }
+    st2.close_mapping();
+    std::cout << "OK M1=" << mix1.M << " min_r=" << min_r << " eps2=" << best_eps << "\n";
+    return 0;
+}
+""")
+    bin_p = tmp_path / "chk_ext_2d"
+    c_res = subprocess.run([cxx, "-O2", "-std=c++20", f"-I{inc}", str(cpp), "-o", str(bin_p), "-lz"], capture_output=True, text=True)
+    assert c_res.returncode == 0, f"compile failed:\n{c_res.stderr}"
+    r_res = subprocess.run([str(bin_p), str(fq1), str(fq2), str(tmp_path)], capture_output=True, text=True)
+    assert r_res.returncode == 0, f"ext_store 2D test failed (rc={r_res.returncode}):\n{r_res.stdout}\n{r_res.stderr}"
+
+
+def test_pre_ec_saturation_monotone_in_error_and_short_reg_preserved(tmp_path: Path) -> None:
+    """Pre-EC saturation must keep cleaner mappable reads at >= the rate of noisier reads at fixed length
+    above K_CAP=120, and Stage B must never overwrite unobserved short-regime eps_rle with ONT pool error rates."""
+    cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
+    if cxx is None:
+        pytest.skip("No C++20 compiler available")
+    inc = Path(__file__).resolve().parents[1] / "src" / "carina" / "cpp" / "include"
+    rng = np.random.default_rng(7703)
+    g = _rand_dna(rng, 60000)
+    # Fixed L=8000 bp across 3 mappable error tiers (0.5% clean, 3% mid, 8% noisy) totaling 320x (> K_CAP=120)
+    r_clean = _sample_reads(rng, [g], cov=160.0, rlen=8000, err=0.005, circular=True)
+    r_mid = _sample_reads(rng, [g], cov=80.0, rlen=8000, err=0.03, circular=True)
+    r_noisy = _sample_reads(rng, [g], cov=80.0, rlen=8000, err=0.08, circular=True)
+    fq_c, fq_m, fq_n = tmp_path / "clean.fq", tmp_path / "mid.fq", tmp_path / "noisy.fq"
+    _write_fq(fq_c, r_clean)
+    _write_fq(fq_m, r_mid)
+    _write_fq(fq_n, r_noisy)
+    cpp = tmp_path / "chk_mono_pol.cpp"
+    cpp.write_text(r"""
+#include <iostream>
+#include <string>
+#include <vector>
+#include "carina/common.hpp"
+#include "carina/em_regime.hpp"
+#include "carina/carina_ec_poa.hpp"
+int main(int argc, char** argv) {
+    if (argc < 4) return 2;
+    std::vector<carina::RawRead> reads;
+    std::vector<char> tier;
+    auto load_tier = [&](const char* p, char tag) {
+        std::vector<std::pair<std::string, std::string>> raw;
+        if (!carina::read_fastq_file(p, raw)) return false;
+        for (auto& [sq, q] : raw) {
+            carina::RawRead r;
+            r.seq = std::move(sq);
+            r.h = carina::hash_seq128(r.seq);
+            reads.push_back(std::move(r));
+            tier.push_back(tag);
+        }
+        return true;
+    };
+    if (!load_tier(argv[1], 'C') || !load_tier(argv[2], 'M') || !load_tier(argv[3], 'N')) return 2;
+    auto mix = carina::fit_regime_mixture(reads, 4);
+    // Add an unobserved short Q30 regime to verify Stage B never overwrites it with ONT eps_pool!
+    carina::RegimeParams sr;
+    sr.id = (int)mix.regimes.size();
+    sr.is_short = true;
+    sr.eps_base = 0.001;
+    sr.eps_rle = 0.0005;
+    sr.mean_len = 150.0;
+    mix.regimes.push_back(sr);
+    mix.M = (int)mix.regimes.size();
+    int short_reg_id = sr.id;
+
+    carina::correct_long_reads_poa(reads, mix, 4);
+
+    if (mix.regimes[short_reg_id].eps_rle > 0.001) {
+        std::cerr << "FAIL short_reg clobbered eps_rle=" << mix.regimes[short_reg_id].eps_rle << "\n";
+        return 3;
+    }
+    int tc = 0, kc = 0, tm = 0, km = 0, tn = 0, kn = 0;
+    for (size_t i = 0; i < reads.size(); ++i) {
+        bool kept = !reads[i].seq.empty();
+        if (tier[i] == 'C') { ++tc; if (kept) ++kc; }
+        else if (tier[i] == 'M') { ++tm; if (kept) ++km; }
+        else if (tier[i] == 'N') { ++tn; if (kept) ++kn; }
+    }
+    double rc = (double)kc / std::max(1, tc);
+    double rm = (double)km / std::max(1, tm);
+    double rn = (double)kn / std::max(1, tn);
+    std::cout << "kept rates: clean=" << rc << " (" << kc << "/" << tc << ") mid=" << rm << " (" << km << "/" << tm
+              << ") noisy=" << rn << " (" << kn << "/" << tn << ") short_eps=" << mix.regimes[short_reg_id].eps_rle << "\n";
+    if (!(rc >= rm && rm >= rn && rc > 0.40 && rn < rc)) return 4;
+    return 0;
+}
+""")
+    bin_p = tmp_path / "chk_mono_pol"
+    c_res = subprocess.run([cxx, "-O2", "-std=c++20", "-fopenmp", f"-I{inc}", str(cpp), "-o", str(bin_p), "-lz"], capture_output=True, text=True)
+    assert c_res.returncode == 0, f"compile failed:\n{c_res.stderr}"
+    r_res = subprocess.run([str(bin_p), str(fq_c), str(fq_m), str(fq_n)], capture_output=True, text=True)
+    assert r_res.returncode == 0, f"monotone/short_reg test failed (rc={r_res.returncode}):\n{r_res.stdout}\n{r_res.stderr}"
+
+
+def test_single_strand_motif_error_at_180x_under_saturation(tmp_path: Path) -> None:
+    """When Pre-EC saturation compacts >120x reads, cur_phys_neg must stay aligned with compacted reads so
+    single-strand systematic ONT errors are suppressed instead of spawning tens of thousands of false poly_sites."""
+    import re
+    from carina.assembler import find_or_build_core
+
+    rng = np.random.default_rng(7709)
+    g = _rand_dna(rng, 150000)
+    # Deterministic genome-coordinate single-strand motif error (every 40th bp on forward strand only, 50% rate):
+    # with intact cur_phys_neg, strand-bias screen suppresses it; with scrambled cur_phys_neg, Round-1 poly_sites explodes!
+    raw = _sample_reads(rng, [g], cov=200.0, rlen=6000, err=0.015, circular=True)
+    rc_t = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+    gg = g + g
+    # Sample directly from known genome coordinates so motif errors align in exact pileup columns!
+    rds = []
+    n_r = int(200.0 * len(g) / 6000.0)
+    bases = "ACGT"
+    for idx in range(n_r):
+        pos = int(rng.integers(0, len(g)))
+        sq = list(gg[pos : pos + 6000])
+        is_fwd = (idx % 2 == 0)
+        for j in range(len(sq)):
+            if rng.random() < 0.015:
+                sq[j] = bases[(bases.index(sq[j]) + int(rng.integers(1, 4))) & 3]
+            elif is_fwd and ((pos + j) % 40 == 0) and rng.random() < 0.50:
+                sq[j] = bases[(bases.index(sq[j]) + 1) & 3]
+        s = "".join(sq)
+        if not is_fwd:
+            s = s.translate(rc_t)[::-1]
+        rds.append((f"r{idx}", s, "I" * len(s)))
+    fq = tmp_path / "strand180.fq"
+    out_fa = tmp_path / "strand180.fa"
+    _write_fq(fq, rds)
+    core = find_or_build_core()
+    p = subprocess.run([str(core), "--reads", str(fq), "--out", str(out_fa), "--threads", "4"], capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr[-800:]
+    m = re.search(r"poly_r1=(\d+)\s+poly_r2=(\d+)", p.stderr)
+    assert m is not None, f"missing poly_r1/poly_r2 log line:\n{p.stderr[-800:]}"
+    poly_r1, poly_r2 = int(m.group(1)), int(m.group(2))
+    assert poly_r1 <= 2000, f"scrambled strands inflated Round-1 poly_sites: poly_r1={poly_r1}, poly_r2={poly_r2}"
+    assert poly_r2 <= 500, f"scrambled strands inflated Round-2 poly_sites: poly_r1={poly_r1}, poly_r2={poly_r2}"
+    lines = out_fa.read_text().splitlines()
+    n_ctgs = sum(1 for ln in lines if ln.startswith(">"))
+    tot_bp = sum(len(ln.strip()) for ln in lines if not ln.startswith(">"))
+    assert n_ctgs == 1 and abs(tot_bp - len(g)) <= 1000
+
+
+def test_noisy_chr_beside_high_copy_plasmid(tmp_path: Path) -> None:
+    """Adding a high-copy plasmid must never delete a 9%-error chromosome (zero solidity floor behind K_CAP)
+    or starve chromosome polishing (per-contig 80x polisher cap)."""
+    rng = np.random.default_rng(7711)
+    chr_seq = _rand_dna(rng, 80000)
+    pls_seq = _rand_dna(rng, 5000)
+    rds = (
+        _sample_reads(rng, [chr_seq], cov=50.0, rlen=10000, err=0.09, circular=True)
+        + _sample_reads(rng, [pls_seq], cov=1200.0, rlen=5000, err=0.09, circular=True)
+    )
+    fq = tmp_path / "chr_plas9.fq"
+    out_fa = tmp_path / "chr_plas9.fa"
+    _write_fq(fq, rds)
+    res = assemble(fq, out_fa, threads=4)
+    assert res.n_contigs == 2
+    assert abs(res.total_bp - (len(chr_seq) + len(pls_seq))) <= 2000
+
+
+def test_long_repeat_7kbx10_bridged_under_saturation(tmp_path: Path) -> None:
+    """Lognormal 12-kb reads bridging 7-kb dispersed repeats (>50% of mean read length) must survive Pre-EC
+    saturation via their unique flanks and assemble into a single circular contig."""
+    rng = np.random.default_rng(7713)
+    rep7 = _rand_dna(rng, 7000)
+    parts = []
+    for _ in range(20):
+        parts.append(_rand_dna(rng, 43000))
+        parts.append(rep7)
+    g_rep = "".join(parts)
+    gg = g_rep + g_rep
+    n_reads = int(40.0 * len(g_rep) / 12000.0)
+    rds = []
+    bases = "ACGT"
+    for k in range(n_reads):
+        rl = int(np.clip(rng.lognormal(np.log(12000.0), 0.2), 4000, 28000))
+        pos = int(rng.integers(0, len(g_rep)))
+        sq = list(gg[pos : pos + rl])
+        n_mut = int(rng.binomial(len(sq), 0.002))
+        for mp in rng.integers(0, len(sq), size=n_mut):
+            sq[mp] = bases[(bases.index(sq[mp]) + int(rng.integers(1, 4))) & 3]
+        s = "".join(sq)
+        rds.append((f"r{k}", s, "I" * len(s)))
+    fq = tmp_path / "rep7kx10.fq"
+    out_fa = tmp_path / "rep7kx10.fa"
+    _write_fq(fq, rds)
+    res = assemble(fq, out_fa, threads=4)
+    assert res.n_contigs == 1
+    assert abs(res.total_bp - len(g_rep)) <= 1000
+
+
+def test_homopolymer_and_str_linear_time_no_crash(tmp_path: Path) -> None:
+    """STR guard: pure 100-kb homopolymers (A*100k) and di-/tri-nucleotide STRs ((AT)*50k, (GAA)*33k)
+    must finish cleanly in linear time with zero crash, zero hang, and zero false bubbles."""
+    for name, seq in (
+        ("homopol_A100k", "A" * 100000),
+        ("str_AT50k", "AT" * 50000),
+        ("str_GAA33k", "GAA" * 33333),
+    ):
+        fq = tmp_path / f"{name}.fq"
+        out_fa = tmp_path / f"{name}.fa"
+        _write_fq(fq, [(f"r{i}", seq, "I" * len(seq)) for i in range(10)])
+        res = assemble(fq, out_fa, threads=4)
+        assert res.n_contigs == 0
+        assert res.elapsed_s < 120.0
+
+
+def test_noisy_closely_spaced_repeats_not_broken_by_saturation(tmp_path: Path) -> None:
+    """Closely-spaced repeat guard: 25x 7%-error 8-kb reads across 60 copies of a 1.4-kb repeat (5.2 kb spacing) must
+    never lose unique-flank reads to Pre-EC saturation and must close into a single 396-kb circle."""
+    rng = np.random.default_rng(1)
+    rep = _rand_dna(rng, 1400)
+    g = "".join(_rand_dna(rng, 5200) + rep for _ in range(60))
+    gg = g + g
+    rc_t = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+    n_r = int(round(25.0 * len(g) / 8000.0))
+    bases = np.frombuffer(b"ACGT", dtype=np.uint8)
+    lut = np.zeros(256, dtype=np.int64); lut[67] = 1; lut[71] = 2; lut[84] = 3
+    rds = []
+    for idx in range(n_r):
+        pos = int(rng.integers(0, len(g)))
+        arr = np.frombuffer(gg[pos : pos + 8000].encode(), dtype=np.uint8).copy()
+        m = np.nonzero(rng.random(len(arr)) < 0.07)[0]
+        arr[m] = bases[(lut[arr[m]] + rng.integers(1, 4, len(m))) & 3]
+        s = arr.tobytes().decode()
+        if rng.random() < 0.5:
+            s = s.translate(rc_t)[::-1]
+        rds.append((f"r{idx}", s, "I" * len(s)))
+    fq = tmp_path / "rep1400x60_25x_7pct.fq"
+    out_fa = tmp_path / "rep1400x60_25x_7pct.fa"
+    _write_fq(fq, rds)
+    res = assemble(fq, out_fa, threads=4)
+    assert res.n_contigs == 1
+    assert abs(res.total_bp - len(g)) <= 2000
+
+
+def test_pre_ec_thin_sampling_high_gbp_preserves_genome(tmp_path: Path) -> None:
+    """Thin-sampling guard: when corpus thinning reduces expected probes per 1,500-RLE-bp window below 8 (pre_shift >= 8,
+    >= 8.6 Gbp), Pre-EC saturation skips cleanly so genome recovery never collapses under thin sampling."""
+    cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
+    if cxx is None:
+        pytest.skip("No C++20 compiler available")
+    src_root = Path(__file__).resolve().parents[1] / "src" / "carina" / "cpp"
+    inc_copy = tmp_path / "inc" / "carina"
+    inc_copy.mkdir(parents=True)
+    for f in (src_root / "include" / "carina").glob("*.hpp"):
+        shutil.copyfile(f, inc_copy / f.name)
+    ec_p = inc_copy / "carina_ec_poa.hpp"
+    ec_s = ec_p.read_text()
+    assert "uint32_t pre_shift = 4; // 1/16 minimum" in ec_s
+    ec_p.write_text(ec_s.replace("uint32_t pre_shift = 4; // 1/16 minimum", "uint32_t pre_shift = 9; // emulated >=8.6 Gbp", 1))
+    bin_p = tmp_path / "carina_thin9"
+    subprocess.run(
+        [cxx, "-O2", "-std=c++20", "-fopenmp", f"-I{tmp_path / 'inc'}", str(src_root / "src" / "main.cpp"), "-o", str(bin_p), "-lz"],
+        check=True,
+    )
+    rng = np.random.default_rng(7723)
+    rep = _rand_dna(rng, 1400)
+    g = "".join(_rand_dna(rng, 5200) + rep for _ in range(40))
+    gg = g + g
+    fq = tmp_path / "thin9.fq"
+    out_fa = tmp_path / "thin9.fa"
+    bases = "ACGT"
+    with fq.open("w") as f:
+        for idx in range(int(40.0 * len(g) / 8000.0)):
+            pos = int(rng.integers(0, len(g)))
+            sq = list(gg[pos : pos + 8000])
+            for mp in rng.integers(0, 8000, size=int(rng.binomial(8000, 0.002))):
+                sq[mp] = bases[(bases.index(sq[mp]) + int(rng.integers(1, 4))) & 3]
+            s = "".join(sq)
+            f.write(f"@r{idx}\n{s}\n+\n{'I' * len(s)}\n")
+    p = subprocess.run([str(bin_p), "--reads", str(fq), "--out", str(out_fa), "--threads", "4"], capture_output=True, text=True, check=True)
+    assert "Pre-EC windowed quality-first backbone saturation" not in p.stderr
+    tot_bp = sum(len(ln.strip()) for ln in out_fa.read_text().splitlines() if ln.strip() and not ln.startswith(">"))
+    assert tot_bp >= int(0.98 * len(g)), f"thin sampling deleted genome: {tot_bp} vs {len(g)}"

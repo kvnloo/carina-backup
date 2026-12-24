@@ -201,11 +201,10 @@ discover_contained_overlaps_and_phase(
             if (i >= K - 1) {
                 int p = i - K + 1;
                 uint64_t mh = sh[p];
-                int mo = 0;
                 for (int off = 1; off < n_sub; ++off) {
-                    if (sh[p + off] < mh) { mh = sh[p + off]; mo = off; }
+                    if (sh[p + off] < mh) mh = sh[p + off];
                 }
-                if (mo == 0 || mo == n_sub - 1) {
+                if (sh[p] == mh || sh[p + n_sub - 1] == mh) {
                     out.push_back(std::min(kf, kr));
                 }
             }
@@ -2897,15 +2896,12 @@ assemble_phased_string_graph(
                         pairs.push_back({best_a, best_b});
                     }
 
-                    std::vector<std::tuple<int, int, bool>> ext_pairs;
-                    for (const auto& pr : pairs) ext_pairs.push_back({pr.first, pr.second, false});
-
                     for (int a = 0; a < kin; ++a) remove_u_edge(ins[a].first, H);
                     for (int b = 0; b < kout; ++b) remove_u_edge(H, outs[b].first);
 
-                    double scale_d = 1.0 / (double)ext_pairs.size();
+                    double scale_d = 1.0 / (double)pairs.size();
                     unitigs[h_uid].mean_depth *= scale_d;
-                    for (size_t p = 0; p < ext_pairs.size(); ++p) {
+                    for (size_t p = 0; p < pairs.size(); ++p) {
                         int target_H = H;
                         if (p > 0) {
                             int copy_uid = (int)unitigs.size();
@@ -2916,21 +2912,8 @@ assemble_phased_string_graph(
                             Nu = (int)unitigs.size();
                             target_H = 2 * copy_uid + (H & 1);
                         }
-                        auto [ia, ob, dup_o] = ext_pairs[p];
+                        auto [ia, ob] = pairs[p];
                         int target_O = outs[ob].first;
-                        if (dup_o) {
-                            int o_uid = target_O >> 1;
-                            int o_dir = target_O & 1;
-                            int co_uid = (int)unitigs.size();
-                            Unitig co = unitigs[o_uid];
-                            co.id = co_uid;
-                            co.mean_depth *= 0.5;
-                            unitigs[o_uid].mean_depth *= 0.5;
-                            unitigs.push_back(std::move(co));
-                            u_adj.resize(unitigs.size() * 2);
-                            Nu = (int)unitigs.size();
-                            target_O = 2 * co_uid + o_dir;
-                        }
                         u_adj[ins[ia].first].push_back({target_H, ins[ia].second});
                         u_adj[target_H ^ 1].push_back({ins[ia].first ^ 1, ins[ia].second});
                         u_adj[target_H].push_back({target_O, outs[ob].second});
@@ -3125,10 +3108,11 @@ assemble_phased_string_graph(
                     }
                     double da = unitigs[ua].mean_depth, db = unitigs[ub].mean_depth;
                     double dh = unitigs[h_uid].mean_depth;
-                    bool is_2n_hom = !unitigs[h_uid].duplicated &&
+                    bool arms_phased = (unitigs[ua].phased_frac >= 0.25 || unitigs[ub].phased_frac >= 0.25);
+                    bool is_2n_hom = !unitigs[h_uid].duplicated && arms_phased &&
                                      (unitigs[h_uid].phased_frac <= 0.40 &&
                                       std::min(da, db) >= 3.0 && std::min(da, db) >= 0.30 * std::max(da, db) &&
-                                      h_term && (dh >= 1.30 * std::min(da, db) || ab_term));
+                                      h_term && dh >= 1.30 * std::min(da, db));
                     bool is_1n_open_fork = (unitigs[h_uid].phased_frac >= 0.55 &&
                                             dh < 1.35 * std::max(da, db) &&
                                             (ab_term || (h_lin_in && unitigs[h_uid].seq.size() >= 30000)));
@@ -3321,7 +3305,7 @@ assemble_phased_string_graph(
                                         (unitigs[us].phased_frac <= 0.50 || unitigs[ut].phased_frac <= 0.50 ||
                                          std::max(ds_h, dt_h) >= 1.35 * std::min(da, db)));
                     bool dip_drop = (std::max(ds_t, dt_t) >= 1.30 * std::min(da, db));
-                    bool is_dip = has_k2 && balanced && dip_drop && flank_is_2n;
+                    bool is_dip = has_k2 && balanced && dip_drop && flank_is_2n && (rle_encode(get_ou_seq(oa)).bases != rle_encode(get_ou_seq(ob)).bases);
 
                     if (is_dip) {
                         if (get_ou_seq(ob) < get_ou_seq(oa)) {
@@ -3354,7 +3338,9 @@ assemble_phased_string_graph(
                     if (ut == us || ua == us || ua == ut) continue;
                     double da = unitigs[ua].mean_depth;
                     double ds = std::max(unitigs[us].mean_depth, unitigs[ut].mean_depth);
-                    bool is_dip = (unitigs[ua].phased_frac >= 0.25 && da >= 4.0 && da >= 0.25 * ds && ds >= 1.35 * da);
+                    // Type-1 triangle bubble (oa bypasses direct edge ou->ow): compare all 4 terms in RLE bases (~150 RLE ~= 200 raw bp)!
+                    int64_t ins_rle = (int64_t)rle_encode(unitigs[ua].seq).bases.size() - (int64_t)ov_ua - (int64_t)u_adj[oa][0].ovl_rle + (int64_t)ov_uw;
+                    bool is_dip = (ins_rle >= 150 && unitigs[ua].phased_frac >= 0.25 && da >= 4.0 && da >= 0.25 * ds && ds >= 1.35 * da);
                     bub_from[ou] = {ou, oa, -1, ow, ov_ua, ov_uw, u_adj[oa][0].ovl_rle, 0, is_dip};
                     bub_sinks.insert(ow);
                     bub_arm_uids.insert(ua);

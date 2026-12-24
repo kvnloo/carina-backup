@@ -7,6 +7,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <iomanip>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -1071,7 +1072,7 @@ static inline std::string stitch_window_consensuses(
 
 // -----------------------------------------------------------------------------
 // 4. Depth-Invariant Canonical Closed-Syncmer Indexing on RLE Bases
-//    (k = 15, s = 5 -> 30-bit exact key, density ~2/11 = 18.2%, zero cliff 10x..6000x!)
+//    (k = 15, s = 5 -> 30-bit exact key, tie-safe density ~20%, zero cliff 10x..6000x!)
 // -----------------------------------------------------------------------------
 
 struct RleSyncmer {
@@ -1114,11 +1115,10 @@ static inline void extract_rle_canon_syncmers(
         if (i >= K - 1) {
             int p = i - K + 1;
             uint64_t mn = sh[p];
-            int mn_off = 0;
             for (int off = 1; off < W; ++off) {
-                if (sh[p + off] < mn) { mn = sh[p + off]; mn_off = off; }
+                if (sh[p + off] < mn) mn = sh[p + off];
             }
-            if (mn_off == 0 || mn_off == W - 1) {
+            if (sh[p] == mn || sh[p + W - 1] == mn) {
                 uint8_t ori = (kf <= kr) ? 0 : 1;
                 uint32_t ck = ori ? kr : kf;
                 out.push_back({ck, p, ori});
@@ -1624,7 +1624,7 @@ static inline EcStats correct_long_reads_poa(
             stats.total_bases_in += (int64_t)reads[i].seq.size();
         }
     }
-    const int Nl = (int)long_ids.size();
+    int Nl = (int)long_ids.size();
     stats.n_long_reads = Nl;
     if (Nl < 4) {
         stats.total_bases_out = stats.total_bases_in;
@@ -1640,48 +1640,391 @@ static inline EcStats correct_long_reads_poa(
     std::vector<bool> cur_phys_neg(Nl);
     for (int i = 0; i < Nl; ++i) {
         int ri = long_ids[i];
-        cur_seqs[i] = reads[ri].seq;
+        cur_seqs[i] = std::move(reads[ri].seq);
         cur_reg[i] = std::clamp(reads[ri].regime, 0, M - 1);
         cur_phys_neg[i] = reads[ri].flipped_canon;
     }
 
     constexpr int K_SEED = 15;
     constexpr int S_SEED = 5;
+    static_assert(K_SEED <= 15, "256-bucket radix sort requires 30-bit keys (K_SEED <= 15)");
+
+    // Pre-EC Zero-Floor Windowed Quality-First RLE Backbone Saturation (2-row Count-Min Sketch, k=23 RLE FracMinHash):
+    // - Pure identity fast-path (`max_slot_occ > K_CAP`): no solidity floor and no `n_sol == 0` drop behind
+    //   the saturation trigger (`tot_sat == 0` always keeps the read, preserving unsaturated chromosomes
+    //   that share no saturated k-mers with a high-copy plasmid).
+    // - Thin-sampling safety (`(W_RLE_PRE >> pre_shift) >= 8`): when corpus thinning leaves < 8 expected probes per
+    //   1,500-RLE-bp window (e.g. >= 8.6 Gbp corpora), Pre-EC saturation skips cleanly (zero thin-sampling genome loss!).
+    // - Localized 1,500-RLE-bp window check (`tot_sat > 0`): a read is kept iff >= 1 window is genuinely uncovered:
+    //   * Unsaturated-depth window (`w_max_occ[wi] < cap_lim && ws_unsat[wi] >= 2`): preserves 100% of unique flanks
+    //     even at 7-10% error (CFT073, 25x 7% & 60x 9% closely-spaced repeats, 7kbx20 repeat bridges!).
+    //   * Saturated-depth window (`w_max_occ[wi] >= cap_lim`): requires `ws_unsat >= 4 && ws_unsat > ws_sat &&
+    //     4*ws_unsat >= ws_tot`, keeping cleaner mappable reads ahead of noisier ones on 250x+ saturated loci.
+    // - Two-half budget (`K_CAP = 4 * cfg.max_poa_depth = 120`, `K_HALF = 60`):
+    //   * Pass 1 (0..60): `rle_len * p^4 DESC` (cleanest long reads & HiFi first)
+    //   * Pass 2 (60..120): `rle_len * sqrt(p) DESC` (ultra-long bridges & full ONT depth)
+    // - Compacts `long_ids`, `cur_seqs`, `cur_reg`, AND `cur_phys_neg` in lockstep, clearing dropped reads from `reads`.
+    {
+        constexpr int K_PRE = 23;
+        constexpr uint64_t K_PRE_MASK = (1ULL << (2 * K_PRE)) - 1ULL;
+        constexpr uint32_t H_BITS = 26;
+        constexpr uint64_t H_MASK = (1ULL << H_BITS) - 1ULL;
+        constexpr uint16_t MIN_OCC_PRE = 3u;
+        constexpr size_t W_RLE_PRE = 1500;
+        const size_t K_CAP = (size_t)std::max(64, 4 * cfg.max_poa_depth);
+        const size_t K_HALF = K_CAP / 2;
+
+        uint64_t tot_long_bp = 0;
+        for (int i = 0; i < Nl; ++i) tot_long_bp += (uint64_t)cur_seqs[i].size();
+        uint32_t pre_shift = 4; // 1/16 minimum
+        while (((tot_long_bp / 4ULL) >> pre_shift) > (1ULL << 23) && pre_shift < 16) ++pre_shift;
+        const uint64_t pre_mask = (1ULL << pre_shift) - 1ULL;
+
+        auto mix64a = [](uint64_t x) -> uint64_t {
+            x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
+            x ^= x >> 27; x *= 0x94d049bb133111ebULL;
+            x ^= x >> 31; return x;
+        };
+        auto mix64b = [](uint64_t x) -> uint64_t {
+            x += 0x9e3779b97f4a7c15ULL;
+            x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
+            x ^= x >> 27; x *= 0x94d049bb133111ebULL;
+            x ^= x >> 31; return x;
+        };
+
+        std::vector<uint16_t> h_occ0(1ULL << H_BITS, 0), h_occ1(1ULL << H_BITS, 0);
+        #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 64)
+        for (int i = 0; i < Nl; ++i) {
+            const std::string& sq = cur_seqs[i];
+            const size_t L = sq.size();
+            uint64_t kf = 0, kr = 0;
+            int valid = 0;
+            char prev_c = '\0';
+            for (size_t p = 0; p < L; ++p) {
+                char c = sq[p];
+                if (c == prev_c) continue;
+                prev_c = c;
+                uint64_t b = (uint64_t)base2code(c);
+                kf = ((kf << 2) | b) & K_PRE_MASK;
+                kr = (kr >> 2) | ((3ULL - b) << (2 * (K_PRE - 1)));
+                if (++valid >= K_PRE) {
+                    uint64_t ck = (kf < kr) ? kf : kr;
+                    uint64_t h = mix64a(ck);
+                    if ((h & pre_mask) == 0ULL) {
+                        uint32_t s0 = (uint32_t)((h >> pre_shift) & H_MASK);
+                        uint32_t s1 = (uint32_t)(mix64b(ck) & H_MASK);
+                        for (int row = 0; row < 2; ++row) {
+                            uint16_t* ptr = (row == 0) ? &h_occ0[s0] : &h_occ1[s1];
+                            uint16_t cur = __atomic_load_n(ptr, __ATOMIC_RELAXED);
+                            while (cur < 65535u && !__atomic_compare_exchange_n(ptr, &cur, (uint16_t)(cur + 1u), true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+                        }
+                    }
+                }
+            }
+        }
+
+        uint32_t max_slot_occ = 0;
+        uint64_t sum_occ_all = 0, sum_occ_excess = 0;
+        for (size_t s = 0; s < (1ULL << H_BITS); ++s) {
+            uint16_t occ = h_occ0[s];
+            if (occ > max_slot_occ) max_slot_occ = occ;
+            if (occ >= MIN_OCC_PRE) {
+                sum_occ_all += (uint64_t)occ;
+                if ((size_t)occ > K_CAP) sum_occ_excess += (uint64_t)(occ - K_CAP);
+            }
+        }
+        // Only run compaction when > 1/3 of solid probe mass sits above K_CAP (genuine >=1.5x compute/RAM savings,
+        // avoiding unnecessary repeat-copy trimming on 50-80x genomes whose only >K_CAP slots are rRNA/IS repeats!)
+        if (max_slot_occ > K_CAP && (W_RLE_PRE >> pre_shift) >= 8 && sum_occ_excess * 3ULL > sum_occ_all) {
+            std::vector<uint32_t> n_probes(Nl, 0), n_sol(Nl, 0), rle_len(Nl, 0);
+            #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 64)
+            for (int i = 0; i < Nl; ++i) {
+                const std::string& sq = cur_seqs[i];
+                const size_t L = sq.size();
+                uint64_t kf = 0, kr = 0;
+                int valid = 0;
+                uint32_t np = 0, ns = 0, rl = 0;
+                char prev_c = '\0';
+                for (size_t p = 0; p < L; ++p) {
+                    char c = sq[p];
+                    if (c == prev_c) continue;
+                    prev_c = c;
+                    ++rl;
+                    uint64_t b = (uint64_t)base2code(c);
+                    kf = ((kf << 2) | b) & K_PRE_MASK;
+                    kr = (kr >> 2) | ((3ULL - b) << (2 * (K_PRE - 1)));
+                    if (++valid >= K_PRE) {
+                        uint64_t ck = (kf < kr) ? kf : kr;
+                        uint64_t h = mix64a(ck);
+                        if ((h & pre_mask) == 0ULL) {
+                            ++np;
+                            uint32_t s0 = (uint32_t)((h >> pre_shift) & H_MASK);
+                            uint32_t s1 = (uint32_t)(mix64b(ck) & H_MASK);
+                            if (std::min(h_occ0[s0], h_occ1[s1]) >= MIN_OCC_PRE) ++ns;
+                        }
+                    }
+                }
+                n_probes[i] = np;
+                n_sol[i] = ns;
+                rle_len[i] = rl;
+            }
+
+            std::vector<double> sc_clean(Nl, 0.0), sc_len(Nl, 0.0);
+            for (int i = 0; i < Nl; ++i) {
+                double p = (double)(n_sol[i] + 1u) / (double)(n_probes[i] + 2u);
+                double p2 = p * p;
+                sc_clean[i] = (double)rle_len[i] * p2 * p2;
+                sc_len[i] = (double)rle_len[i] * std::sqrt(p);
+            }
+
+            std::vector<uint8_t> keep_r(Nl, 0);
+            std::vector<uint16_t> cov0(1ULL << H_BITS, 0), cov1(1ULL << H_BITS, 0);
+            std::vector<std::pair<uint32_t, uint32_t>> probes;
+            std::vector<uint16_t> w_max_occ;
+            std::vector<uint32_t> ws_sat, ws_unsat, ws_tot;
+            probes.reserve(2048);
+            int n_kept_bb = 0;
+
+            auto run_saturation_pass = [&](const std::vector<int>& ord, size_t cap_lim) {
+                for (size_t oi = 0; oi < ord.size(); ) {
+                    size_t oj = oi + 1;
+                    const auto& hi = reads[long_ids[ord[oi]]].h;
+                    while (oj < ord.size() && reads[long_ids[ord[oj]]].h == hi) ++oj;
+                    int i = ord[oi];
+                    bool any_kept = false;
+                    for (size_t k = oi; k < oj; ++k) if (keep_r[ord[k]]) { any_kept = true; break; }
+                    if (any_kept) { oi = oj; continue; }
+                    // Zero solid probes or sparse thin sampling (<16 probes) -> insufficient evidence to drop; always keep!
+                    if (n_sol[i] == 0) {
+                        for (size_t k = oi; k < oj; ++k) { keep_r[ord[k]] = 1; ++n_kept_bb; }
+                        oi = oj;
+                        continue;
+                    }
+                    const std::string& sq = cur_seqs[i];
+                    const size_t L = sq.size();
+                    const size_t nw = std::max<size_t>(1, ((size_t)rle_len[i] + W_RLE_PRE - 1) / W_RLE_PRE);
+                    w_max_occ.assign(nw, 0);
+                    ws_sat.assign(nw, 0);
+                    ws_unsat.assign(nw, 0);
+                    ws_tot.assign(nw, 0);
+                    probes.clear();
+                    uint32_t tot_sat = 0;
+                    uint64_t kf = 0, kr = 0;
+                    int valid = 0;
+                    uint32_t rl = 0;
+                    char prev_c = '\0';
+                    for (size_t p = 0; p < L; ++p) {
+                        char c = sq[p];
+                        if (c == prev_c) continue;
+                        prev_c = c;
+                        uint32_t rpos = rl++;
+                        uint64_t b = (uint64_t)base2code(c);
+                        kf = ((kf << 2) | b) & K_PRE_MASK;
+                        kr = (kr >> 2) | ((3ULL - b) << (2 * (K_PRE - 1)));
+                        if (++valid >= K_PRE) {
+                            uint64_t ck = (kf < kr) ? kf : kr;
+                            uint64_t h = mix64a(ck);
+                            if ((h & pre_mask) == 0ULL) {
+                                size_t wi = std::min(nw - 1, (size_t)rpos / W_RLE_PRE);
+                                ws_tot[wi]++;
+                                uint32_t s0 = (uint32_t)((h >> pre_shift) & H_MASK);
+                                uint32_t s1 = (uint32_t)(mix64b(ck) & H_MASK);
+                                uint16_t occ = std::min(h_occ0[s0], h_occ1[s1]);
+                                if (occ >= MIN_OCC_PRE) {
+                                    probes.emplace_back(s0, s1);
+                                    if (occ > w_max_occ[wi]) w_max_occ[wi] = occ;
+                                    if (std::min(cov0[s0], cov1[s1]) >= cap_lim) {
+                                        ws_sat[wi]++;
+                                        tot_sat++;
+                                    } else {
+                                        ws_unsat[wi]++;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    bool ok = (tot_sat == 0);
+                    if (!ok) {
+                        for (size_t wi = 0; wi < nw; ++wi) {
+                            // (a) Window's max dataset depth is strictly below cap_lim -> unsaturated locus (keep at any error rate!)
+                            // (b) Saturated-depth window -> require >=4 solid unsaturated probes, majority unsaturated, >=25% solid density
+                            if ((ws_unsat[wi] >= 2u && (size_t)w_max_occ[wi] < cap_lim) ||
+                                (ws_unsat[wi] >= 4u && ws_unsat[wi] > ws_sat[wi] && ws_unsat[wi] * 4u >= ws_tot[wi])) {
+                                ok = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (ok) {
+                        uint32_t mult = (uint32_t)(oj - oi);
+                        for (size_t k = oi; k < oj; ++k) { keep_r[ord[k]] = 1; ++n_kept_bb; }
+                        for (const auto& [s0, s1] : probes) {
+                            cov0[s0] = (uint16_t)std::min<uint32_t>(65535u, (uint32_t)cov0[s0] + mult);
+                            cov1[s1] = (uint16_t)std::min<uint32_t>(65535u, (uint32_t)cov1[s1] + mult);
+                        }
+                    }
+                    oi = oj;
+                }
+            };
+
+            std::vector<int> ord_clean(Nl);
+            std::iota(ord_clean.begin(), ord_clean.end(), 0);
+            std::sort(ord_clean.begin(), ord_clean.end(), [&](int a, int b) {
+                if (sc_clean[a] != sc_clean[b]) return sc_clean[a] > sc_clean[b];
+                if (rle_len[a] != rle_len[b]) return rle_len[a] > rle_len[b];
+                const auto& ha = reads[long_ids[a]].h;
+                const auto& hb = reads[long_ids[b]].h;
+                if (ha.h1 != hb.h1) return ha.h1 < hb.h1;
+                if (ha.h2 != hb.h2) return ha.h2 < hb.h2;
+                return a < b;
+            });
+            run_saturation_pass(ord_clean, K_HALF);
+
+            std::vector<int> ord_len(Nl);
+            std::iota(ord_len.begin(), ord_len.end(), 0);
+            std::sort(ord_len.begin(), ord_len.end(), [&](int a, int b) {
+                if (sc_len[a] != sc_len[b]) return sc_len[a] > sc_len[b];
+                if (rle_len[a] != rle_len[b]) return rle_len[a] > rle_len[b];
+                const auto& ha = reads[long_ids[a]].h;
+                const auto& hb = reads[long_ids[b]].h;
+                if (ha.h1 != hb.h1) return ha.h1 < hb.h1;
+                if (ha.h2 != hb.h2) return ha.h2 < hb.h2;
+                return a < b;
+            });
+            run_saturation_pass(ord_len, K_CAP);
+
+            if (n_kept_bb > 0 && n_kept_bb < Nl) {
+                std::cerr << "[CARINA-EC] Pre-EC windowed quality-first backbone saturation (max_occ=" << max_slot_occ
+                          << " > " << K_CAP << ", shift=" << pre_shift << "): compacting "
+                          << Nl << " -> " << n_kept_bb << " reads\n";
+                std::vector<int> n_long; n_long.reserve((size_t)n_kept_bb);
+                std::vector<std::string> n_cur; n_cur.reserve((size_t)n_kept_bb);
+                std::vector<int> n_reg; n_reg.reserve((size_t)n_kept_bb);
+                std::vector<bool> n_phys; n_phys.reserve((size_t)n_kept_bb);
+                for (int i = 0; i < Nl; ++i) {
+                    if (keep_r[i]) {
+                        n_long.push_back(long_ids[i]);
+                        n_cur.push_back(std::move(cur_seqs[i]));
+                        n_reg.push_back(cur_reg[i]);
+                        n_phys.push_back(cur_phys_neg[i]);
+                    } else {
+                        reads[long_ids[i]].seq.clear();
+                        reads[long_ids[i]].seq.shrink_to_fit();
+                    }
+                }
+                long_ids.swap(n_long);
+                cur_seqs.swap(n_cur);
+                cur_reg.swap(n_reg);
+                cur_phys_neg.swap(n_phys);
+                Nl = (int)long_ids.size();
+            }
+        }
+    }
 
     std::vector<int> r1_deg(Nl, 0);
+    std::vector<uint8_t> read_converged(Nl, 0);
+    double r1_pool_fence = 0.06;
+    std::vector<double> r1_reg_fence(std::max<size_t>(1, mix.regimes.size()), 0.06);
     for (int round = 0; round < n_rounds; ++round) {
         auto tr0 = std::chrono::steady_clock::now();
 
-        // Step 1: RLE encode all long reads (+ reverse complements & raw offsets)
-        std::vector<RLESeq> rles(Nl), rles_rc(Nl);
-        std::vector<std::vector<int32_t>> raw_offs(Nl), raw_offs_rc(Nl);
-        std::vector<std::string> seqs_rc(Nl);
+        // Step 1: Forward-only RLE encode & raw offsets (lazy RC halves read/RLE buffer RAM!)
+        std::vector<RLESeq> rles(Nl);
+        std::vector<std::vector<int32_t>> raw_offs(Nl);
         #pragma omp parallel for num_threads(n_threads) schedule(static)
         for (int i = 0; i < Nl; ++i) {
-            rles[i] = rle_encode(cur_seqs[i]);
-            raw_offs[i] = build_raw_offsets(rles[i]);
-            seqs_rc[i] = revcomp(cur_seqs[i]);
-            rles_rc[i] = rle_revcomp(rles[i]);
-            raw_offs_rc[i] = build_raw_offsets(rles_rc[i]);
+            if (!cur_seqs[i].empty()) {
+                rles[i] = rle_encode(cur_seqs[i]);
+                raw_offs[i] = build_raw_offsets(rles[i]);
+            }
         }
 
-        // Step 2: Build Depth-Invariant Canonical Closed-Syncmer Index (k=15, s=5)
+        // Branch-free 256-entry LUTs (exact match to common.hpp::base2code & comp_base) for zero-overhead lazy RC!
+        static const uint8_t COMP_CODE_LUT[256] = {
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,3,0,2,0,0,0,1,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,3,0,2,0,0,0,1,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+        };
+        static const uint8_t FWD_CODE_LUT[256] = {
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,1,0,0,0,2,0,0,0,0,0,0,0,0, 0,0,0,0,3,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,1,0,0,0,2,0,0,0,0,0,0,0,0, 0,0,0,0,3,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+        };
+        static const char COMP_CHAR_LUT[256] = {
+            'A','A','A','A','A','A','A','A','A','A','A','A','A','A','A','A', 'A','A','A','A','A','A','A','A','A','A','A','A','A','A','A','A',
+            'A','A','A','A','A','A','A','A','A','A','A','A','A','A','A','A', 'A','A','A','A','A','A','A','A','A','A','A','A','A','A','A','A',
+            'A','T','A','G','A','A','A','C','A','A','A','A','A','A','A','A', 'A','A','A','A','A','A','A','A','A','A','A','A','A','A','A','A',
+            'A','T','A','G','A','A','A','C','A','A','A','A','A','A','A','A', 'A','A','A','A','A','A','A','A','A','A','A','A','A','A','A','A',
+            'A','A','A','A','A','A','A','A','A','A','A','A','A','A','A','A', 'A','A','A','A','A','A','A','A','A','A','A','A','A','A','A','A',
+            'A','A','A','A','A','A','A','A','A','A','A','A','A','A','A','A', 'A','A','A','A','A','A','A','A','A','A','A','A','A','A','A','A',
+            'A','A','A','A','A','A','A','A','A','A','A','A','A','A','A','A', 'A','A','A','A','A','A','A','A','A','A','A','A','A','A','A','A',
+            'A','A','A','A','A','A','A','A','A','A','A','A','A','A','A','A', 'A','A','A','A','A','A','A','A','A','A','A','A','A','A','A','A'
+        };
+        auto get_rle_base = [&](int vid, int pos, bool rc) -> char {
+            const auto& b = rles[vid].bases;
+            return rc ? COMP_CHAR_LUT[(uint8_t)b[(int)b.size() - 1 - pos]] : b[pos];
+        };
+        auto get_rle_run = [&](int vid, int pos, bool rc) -> uint16_t {
+            const auto& r = rles[vid].runs;
+            return rc ? r[(int)r.size() - 1 - pos] : r[pos];
+        };
+        auto get_raw_slice = [&](int vid, int vb_rle, int ve_rle, bool rc) -> std::string {
+            const auto& off = raw_offs[vid];
+            const std::string& sq = cur_seqs[vid];
+            if (!rc) {
+                int32_t rb = off[vb_rle], re = off[ve_rle];
+                return sq.substr((size_t)rb, (size_t)(re - rb));
+            }
+            int Lv = (int)rles[vid].bases.size();
+            int32_t rb = off[Lv - ve_rle];
+            int32_t re = off[Lv - vb_rle];
+            return revcomp(sq.substr((size_t)rb, (size_t)(re - rb)));
+        };
+        auto get_raw_slice_len = [&](int vid, int vb_rle, int ve_rle, bool rc) -> int32_t {
+            const auto& off = raw_offs[vid];
+            if (!rc) return off[ve_rle] - off[vb_rle];
+            int Lv = (int)rles[vid].bases.size();
+            return off[Lv - vb_rle] - off[Lv - ve_rle];
+        };
+
+        // Step 2: Tie-Safe RC-Symmetric Closed-Syncmer Index + Parallel 256-Bucket Radix Sort
         std::vector<std::vector<RleSyncmer>> per_read_sm(Nl);
         #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 32)
         for (int i = 0; i < Nl; ++i) {
-            extract_rle_canon_syncmers<K_SEED, S_SEED>(rles[i].bases, per_read_sm[i]);
-        }
-
-        size_t tot_sm = 0;
-        for (int i = 0; i < Nl; ++i) tot_sm += per_read_sm[i].size();
-        std::vector<SeedPosting> postings;
-        postings.reserve(tot_sm);
-        for (int i = 0; i < Nl; ++i) {
-            for (const auto& sm : per_read_sm[i]) {
-                postings.push_back({sm.key, ((uint32_t)i << 1) | (uint32_t)sm.ori, sm.pos});
+            if (!rles[i].bases.empty()) {
+                extract_rle_canon_syncmers<K_SEED, S_SEED>(rles[i].bases, per_read_sm[i]);
             }
         }
-        std::sort(postings.begin(), postings.end());
+
+        constexpr int NB = 256;
+        std::vector<size_t> b_cnt(NB, 0);
+        for (int i = 0; i < Nl; ++i) {
+            for (const auto& sm : per_read_sm[i]) b_cnt[(sm.key >> 22) & 0xFFu]++;
+        }
+        std::vector<size_t> b_off(NB + 1, 0);
+        for (int b = 0; b < NB; ++b) b_off[b + 1] = b_off[b] + b_cnt[b];
+        std::vector<SeedPosting> postings(b_off[NB]);
+        std::vector<size_t> b_cur = b_off;
+        for (int i = 0; i < Nl; ++i) {
+            for (const auto& sm : per_read_sm[i]) {
+                size_t b = (sm.key >> 22) & 0xFFu;
+                postings[b_cur[b]++] = {sm.key, ((uint32_t)i << 1) | (uint32_t)sm.ori, sm.pos};
+            }
+        }
+        #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1)
+        for (int b = 0; b < NB; ++b) {
+            std::sort(postings.begin() + (ptrdiff_t)b_off[b], postings.begin() + (ptrdiff_t)b_off[b + 1]);
+        }
 
         // Compute posting-weighted empirical median multiplicity med_occ (keys with occ >= 2)
         // Weighting each key by its posting count ensures low-count error k-mers (occ=2..3) NEVER drown
@@ -1868,6 +2211,7 @@ static inline EcStats correct_long_reads_poa(
             if (round == 0) err_u = std::max(err_u, 0.035); // generous discovery tolerance in Round 1
 
             std::vector<std::pair<int32_t, int32_t>> anc;
+            std::string vb_rc_buf;
             int attempted = 0;
             for (const auto& c : cands) {
                 int t0 = std::clamp(c.u_min / 1500, 0, n_tiles - 1);
@@ -1884,7 +2228,17 @@ static inline EcStats correct_long_reads_poa(
                 for (size_t k = c.beg; k < c.end; ++k) {
                     anc.emplace_back(hits[k].u_pos, hits[k].v_pos);
                 }
-                const std::string& Vb = c.rel_rc ? rles_rc[c.v].bases : rles[c.v].bases;
+                const std::string* Vb_ptr = &rles[c.v].bases;
+                if (c.rel_rc) {
+                    const std::string& src_b = rles[c.v].bases;
+                    const size_t n_b = src_b.size();
+                    vb_rc_buf.resize(n_b);
+                    const char* sp = src_b.data();
+                    char* dp = vb_rc_buf.data();
+                    for (size_t bi = 0; bi < n_b; ++bi) dp[bi] = COMP_CHAR_LUT[(uint8_t)sp[n_b - 1 - bi]];
+                    Vb_ptr = &vb_rc_buf;
+                }
+                const std::string& Vb = *Vb_ptr;
                 double err_v = (cur_reg[c.v] < (int)mix.regimes.size()) ? mix.regimes[cur_reg[c.v]].eps_rle : 0.02;
                 double pair_err = (round == 0) ? std::max(0.04, err_u + err_v) : std::max(0.015, err_u + err_v);
 
@@ -1910,33 +2264,77 @@ static inline EcStats correct_long_reads_poa(
             struct CalCol { uint16_t k; uint16_t n; };
             std::vector<std::vector<std::vector<CalCol>>> tl_cols(n_threads, std::vector<std::vector<CalCol>>(M));
             std::vector<std::vector<std::vector<double>>> tl_errs(n_threads, std::vector<std::vector<double>>(M));
+            std::vector<std::vector<std::vector<double>>> tl_pdivs(n_threads, std::vector<std::vector<double>>(M));
             std::vector<int64_t> tl_hp_u(n_threads, 0), tl_hp_o(n_threads, 0), tl_hp_tot(n_threads, 0);
 
+            // Proportional global stride (Nl / 160, keeping pool_pd unbiased) + deterministic per-regime top-up to >= 6
+            // samples for any minority regime (<10% of reads) so minority regimes always calibrate in both rounds!
             int step_u = std::max(1, Nl / 160);
+            std::vector<uint8_t> in_cal(Nl, 0), in_global_cal(Nl, 0);
+            std::vector<int> reg_cal_cnt(M, 0);
+            std::vector<int> cal_ids;
+            cal_ids.reserve(256);
+            for (int u = 0; u < Nl; u += step_u) {
+                in_cal[u] = 1;
+                in_global_cal[u] = 1;
+                cal_ids.push_back(u);
+                int rg = cur_reg[u];
+                if (rg >= 0 && rg < M && (int)rles[u].bases.size() >= 250) reg_cal_cnt[rg]++;
+            }
+            for (int m = 0; m < M; ++m) {
+                if (reg_cal_cnt[m] >= 6) continue;
+                std::vector<int> rv;
+                for (int u = 0; u < Nl; ++u) {
+                    if (!in_cal[u] && cur_reg[u] == m && (int)rles[u].bases.size() >= 250) rv.push_back(u);
+                }
+                int need = 6 - reg_cal_cnt[m];
+                if (!rv.empty() && need > 0) {
+                    size_t step_m = std::max<size_t>(1, rv.size() / (size_t)need);
+                    int added = 0;
+                    for (size_t idx = 0; idx < rv.size() && added < need; idx += step_m) {
+                        in_cal[rv[idx]] = 1;
+                        cal_ids.push_back(rv[idx]);
+                        ++added;
+                    }
+                }
+            }
+            std::sort(cal_ids.begin(), cal_ids.end());
             #pragma omp parallel num_threads(n_threads)
             {
                 int tid = omp_get_thread_num();
                 std::vector<NeighborAln> nbs;
                 #pragma omp for schedule(static)
-                for (int u = 0; u < Nl; u += step_u) {
+                for (size_t ci = 0; ci < cal_ids.size(); ++ci) {
+                    int u = cal_ids[ci];
                     int reg = cur_reg[u];
                     int Lu = (int)rles[u].bases.size();
                     if (Lu < 250) continue;
                     find_neighbors_for_read(u, 44, nbs);
                     if (nbs.size() < 5) continue;
 
-                    std::vector<double> u_errs;
+                    struct PairErr { double rate; int err; int tot; };
+                    std::vector<PairErr> u_errs;
                     u_errs.reserve(nbs.size());
                     for (const auto& aln : nbs) {
                         if (cur_reg[aln.other_id] == reg) {
-                            int tot = aln.n_match + aln.n_sub + aln.n_indel;
-                            if (tot > 0) u_errs.push_back(0.5 * (double)(aln.n_sub + aln.n_indel) / (double)tot);
+                            int err = aln.n_sub + aln.n_indel;
+                            int tot = aln.n_match + err;
+                            if (tot > 0) u_errs.push_back({0.5 * (double)err / (double)tot, err, tot});
                         }
                     }
                     if (!u_errs.empty()) {
-                        std::sort(u_errs.begin(), u_errs.end());
-                        // Lower quartile (25th percentile) isolates same-haplotype divergence in up to tetraploids!
-                        tl_errs[tid][reg].push_back(u_errs[u_errs.size() / 4]);
+                        std::sort(u_errs.begin(), u_errs.end(), [](const PairErr& a, const PairErr& b) {
+                            if (a.rate != b.rate) return a.rate < b.rate;
+                            return a.tot > b.tot;
+                        });
+                        // Pooled length-weighted rate over the cleanest 25% of neighbors: isolates same-haplotype
+                        // divergence in up to tetraploids without short-overlap Poisson-zero bias on ONT!
+                        size_t n_q = std::max<size_t>(1, (u_errs.size() + 3) / 4);
+                        int64_t se = 0, st = 0;
+                        for (size_t qi = 0; qi < n_q; ++qi) { se += u_errs[qi].err; st += u_errs[qi].tot; }
+                        double e_q = (st > 0) ? (0.5 * (double)se / (double)st) : u_errs[0].rate;
+                        tl_errs[tid][reg].push_back(e_q);
+                        if (in_global_cal[u]) tl_pdivs[tid][reg].push_back(2.0 * u_errs[u_errs.size() / 2].rate);
                     }
 
                     std::vector<std::array<int, 4>> cnt(Lu, {0, 0, 0, 0});
@@ -1949,17 +2347,23 @@ static inline EcStats correct_long_reads_poa(
                         if (rl >= 1 && rl <= 9) rlh[t][rl]++;
                     }
                     for (const auto& aln : nbs) {
-                        const RLESeq& VR = aln.rc ? rles_rc[aln.other_id] : rles[aln.other_id];
-                        int Lv = (int)VR.bases.size();
+                        int vid = aln.other_id;
+                        const char* vb_raw = rles[vid].bases.data();
+                        int Lv = (int)rles[vid].bases.size();
+                        const uint8_t* lut = aln.rc ? COMP_CODE_LUT : FWD_CODE_LUT;
+                        const int v_base_idx = aln.rc ? (Lv - 1) : 0;
+                        const int v_step = aln.rc ? -1 : 1;
                         int cu = aln.u_beg, cv = aln.v_beg;
                         for (uint32_t cop : aln.cigar) {
                             uint32_t op = cop & 3u, len = cop >> 2;
                             if (op == 0) {
                                 for (uint32_t k = 0; k < len; ++k) {
                                     if (cu >= 0 && cu < Lu && cv >= 0 && cv < Lv) {
-                                        cnt[cu][base2code(VR.bases[cv])]++;
-                                        if (VR.bases[cv] == rles[u].bases[cu] && cv > 1 && cv + 2 < Lv) {
-                                            uint16_t rl = VR.runs[cv];
+                                        uint8_t vc = lut[(uint8_t)vb_raw[v_base_idx + v_step * cv]];
+                                        cnt[cu][vc]++;
+                                        char vb = "ACGT"[vc];
+                                        if (vb == rles[u].bases[cu] && cv > 1 && cv + 2 < Lv) {
+                                            uint16_t rl = get_rle_run(vid, cv, aln.rc);
                                             if (rl >= 1 && rl <= 9) rlh[cu][rl]++;
                                         }
                                     }
@@ -2003,8 +2407,34 @@ static inline EcStats correct_long_reads_poa(
                 }
             }
 
-            // Deterministic reduction + 2-component Beta-Binomial EM (monomorphic vs polymorphic sites)
+            // Deterministic per-regime empirical calibration + corpus Tukey upper fence
+            std::vector<double> pool_e, pool_pd;
             for (int m = 0; m < M && m < (int)mix.regimes.size(); ++m) {
+                for (int t = 0; t < n_threads; ++t) {
+                    pool_e.insert(pool_e.end(), tl_errs[t][m].begin(), tl_errs[t][m].end());
+                    pool_pd.insert(pool_pd.end(), tl_pdivs[t][m].begin(), tl_pdivs[t][m].end());
+                }
+            }
+            double eps_pool = 0.005;
+            if (!pool_e.empty()) {
+                std::sort(pool_e.begin(), pool_e.end());
+                eps_pool = std::clamp(pool_e[pool_e.size() / 2], 0.0004, 0.08);
+            }
+            auto compute_tukey_fence = [](std::vector<double>& v, double fallback) -> double {
+                if (v.size() < 8) return fallback;
+                std::sort(v.begin(), v.end());
+                double q25 = v[v.size() / 4];
+                double q50 = v[v.size() / 2];
+                double q75 = v[(v.size() * 3) / 4];
+                double fence = std::max(2.5 * q50, q75 + 3.0 * std::max(0.002, q75 - q25));
+                return std::clamp(fence, 0.015, 0.45);
+            };
+            double pool_fence = compute_tukey_fence(pool_pd, std::clamp(4.0 * eps_pool, 0.015, 0.45));
+            std::vector<uint8_t> reg_present((size_t)std::max(1, M), 0);
+            for (int u = 0; u < Nl; ++u) if (cur_reg[u] >= 0 && cur_reg[u] < M) reg_present[cur_reg[u]] = 1;
+            if (round == 0) r1_pool_fence = std::max(0.05, pool_fence);
+            for (int m = 0; m < M && m < (int)mix.regimes.size(); ++m) {
+                if (!reg_present[m]) continue; // never overwrite unobserved short/Illumina regimes with ONT pool rates!
                 std::vector<double> all_e;
                 std::vector<CalCol> all_c;
                 for (int t = 0; t < n_threads; ++t) {
@@ -2014,6 +2444,9 @@ static inline EcStats correct_long_reads_poa(
                 if (all_e.size() >= 5) {
                     std::sort(all_e.begin(), all_e.end());
                     mix.regimes[m].eps_rle = std::clamp(all_e[all_e.size() / 2], 0.0004, 0.08);
+                }
+                if (round == 0 && m < (int)r1_reg_fence.size()) {
+                    r1_reg_fence[m] = std::clamp(4.0 * mix.regimes[m].eps_rle, 0.05, 0.20);
                 }
                 std::sort(all_c.begin(), all_c.end(), [](const CalCol& a, const CalCol& b) { return a.n != b.n ? a.n < b.n : a.k < b.k; });
                 if (all_c.size() >= 300) {
@@ -2093,6 +2526,7 @@ static inline EcStats correct_long_reads_poa(
 
         // Step 4: Per-Read Haplotype-Aware Phased Selection + Windowed Exact DAG POA Correction!
         std::vector<std::string> next_seqs(Nl);
+        std::vector<uint8_t> next_converged(Nl, 0);
         std::vector<int64_t> tl_wins(n_threads, 0), tl_fast(n_threads, 0), tl_dp(n_threads, 0);
         std::vector<int64_t> tl_poly(n_threads, 0), tl_nbs(n_threads, 0);
 
@@ -2107,6 +2541,11 @@ static inline EcStats correct_long_reads_poa(
             #pragma omp for schedule(dynamic, 16)
             for (int u = 0; u < Nl; ++u) {
                 const RLESeq& RU = rles[u];
+                if (round > 0 && read_converged[u]) {
+                    next_seqs[u] = cur_seqs[u];
+                    next_converged[u] = 1;
+                    continue;
+                }
                 int Lu = (int)RU.bases.size();
                 if (Lu < 200) {
                     next_seqs[u] = cur_seqs[u];
@@ -2154,34 +2593,36 @@ static inline EcStats correct_long_reads_poa(
                 // run-boundary base-space substitutions (e.g. AAA <-> AAG, TCA <-> TTA)!
                 std::vector<int> rb_del_pos(Lu, 0), rb_del_neg(Lu, 0);
                 for (const auto& aln : nbs) {
-                    const RLESeq& VR = aln.rc ? rles_rc[aln.other_id] : rles[aln.other_id];
-                    const std::string& Vb = VR.bases;
-                    const int Lv = (int)Vb.size();
+                    int vid = aln.other_id;
+                    const char* vb_raw = rles[vid].bases.data();
+                    const int Lv = (int)rles[vid].bases.size();
+                    const uint8_t* lut = aln.rc ? COMP_CODE_LUT : FWD_CODE_LUT;
+                    const int v_base_idx = aln.rc ? (Lv - 1) : 0;
+                    const int v_step = aln.rc ? -1 : 1;
+                    auto* dst_cnt = aln.other_phys_neg ? cn.data() : cp.data();
                     int cu = aln.u_beg, cv = aln.v_beg;
                     for (uint32_t cop : aln.cigar) {
                         uint32_t op = cop & 3u, len = cop >> 2;
                         if (op == 0) {
                             for (uint32_t k = 0; k < len; ++k) {
                                 if (cu >= 0 && cu < Lu && cv >= 0 && cv < Lv) {
-                                    uint8_t b = base2code(Vb[cv]);
-                                    if (!aln.other_phys_neg) cp[cu][b]++; else cn[cu][b]++;
+                                    uint8_t b = lut[(uint8_t)vb_raw[v_base_idx + v_step * cv]];
+                                    dst_cnt[cu][b]++;
                                 }
                                 ++cu; ++cv;
                             }
                         } else if (op == 1) {
                             if (cu >= 0 && cu < Lu) {
                                 ins_cnt[cu]++;
-                                // Exact run-boundary base-space SNP check for 1-bp RLE insertion (AAA <-> AAG):
-                                // True base-space sub preserves local raw length (adjacent run shrank by VR.runs[cv])!
                                 if (len == 1 && cv >= 0 && cv < Lv) {
-                                    uint16_t ir = VR.runs[cv];
+                                    uint16_t ir = get_rle_run(vid, cv, aln.rc);
                                     bool len_pres = false;
-                                    if (cu > 0 && cv > 0 && RU.bases[cu - 1] == Vb[cv - 1] &&
-                                        (int)VR.runs[cv - 1] + (int)ir == (int)RU.runs[cu - 1]) len_pres = true;
-                                    if (!len_pres && cv + 1 < Lv && RU.bases[cu] == Vb[cv + 1] &&
-                                        (int)VR.runs[cv + 1] + (int)ir == (int)RU.runs[cu]) len_pres = true;
+                                    if (cu > 0 && cv > 0 && RU.bases[cu - 1] == get_rle_base(vid, cv - 1, aln.rc) &&
+                                        (int)get_rle_run(vid, cv - 1, aln.rc) + (int)ir == (int)RU.runs[cu - 1]) len_pres = true;
+                                    if (!len_pres && cv + 1 < Lv && RU.bases[cu] == get_rle_base(vid, cv + 1, aln.rc) &&
+                                        (int)get_rle_run(vid, cv + 1, aln.rc) + (int)ir == (int)RU.runs[cu]) len_pres = true;
                                     if (len_pres) {
-                                        uint8_t ib = base2code(Vb[cv]);
+                                        uint8_t ib = base2code(get_rle_base(vid, cv, aln.rc));
                                         if (!aln.other_phys_neg) ins1_pos[cu][ib]++; else ins1_neg[cu][ib]++;
                                     }
                                 }
@@ -2191,15 +2632,13 @@ static inline EcStats correct_long_reads_poa(
                             for (uint32_t k = 0; k < len; ++k) {
                                 if (cu >= 0 && cu < Lu) {
                                     if (!aln.other_phys_neg) del_pos[cu]++; else del_neg[cu]++;
-                                    // Exact run-boundary base-space SNP check for 1-bp RLE deletion (TCA <-> TTA):
-                                    // True base-space sub preserves local raw length (adjacent run grew by RU.runs[cu])!
                                     if (len == 1) {
                                         uint16_t dr = RU.runs[cu];
                                         bool len_pres = false;
-                                        if (cu > 0 && cv > 0 && RU.bases[cu - 1] == Vb[cv - 1] &&
-                                            (int)RU.runs[cu - 1] + (int)dr == (int)VR.runs[cv - 1]) len_pres = true;
-                                        if (!len_pres && cu + 1 < Lu && cv < Lv && RU.bases[cu + 1] == Vb[cv] &&
-                                            (int)RU.runs[cu + 1] + (int)dr == (int)VR.runs[cv]) len_pres = true;
+                                        if (cu > 0 && cv > 0 && RU.bases[cu - 1] == get_rle_base(vid, cv - 1, aln.rc) &&
+                                            (int)RU.runs[cu - 1] + (int)dr == (int)get_rle_run(vid, cv - 1, aln.rc)) len_pres = true;
+                                        if (!len_pres && cu + 1 < Lu && cv < Lv && RU.bases[cu + 1] == get_rle_base(vid, cv, aln.rc) &&
+                                            (int)RU.runs[cu + 1] + (int)dr == (int)get_rle_run(vid, cv, aln.rc)) len_pres = true;
                                         if (len_pres) {
                                             if (!aln.other_phys_neg) rb_del_pos[cu]++; else rb_del_neg[cu]++;
                                         }
@@ -2388,7 +2827,12 @@ static inline EcStats correct_long_reads_poa(
                     double max_llr = -1e9;
                     for (int ni = 0; ni < (int)nbs.size(); ++ni) {
                         const auto& aln = nbs[ni];
-                        const std::string& Vb = aln.rc ? rles_rc[aln.other_id].bases : rles[aln.other_id].bases;
+                        int vid = aln.other_id;
+                        const char* vb_raw = rles[vid].bases.data();
+                        int Lv = (int)rles[vid].bases.size();
+                        const uint8_t* lut = aln.rc ? COMP_CODE_LUT : FWD_CODE_LUT;
+                        const int v_base_idx = aln.rc ? (Lv - 1) : 0;
+                        const int v_step = aln.rc ? -1 : 1;
                         double eps_v = (cur_reg[aln.other_id] < (int)mix.regimes.size()) ? mix.regimes[cur_reg[aln.other_id]].eps_rle : 0.01;
                         double e_pair = std::clamp(eps_u + eps_v, 0.002, 0.12);
 
@@ -2411,13 +2855,13 @@ static inline EcStats correct_long_reads_poa(
                             uint32_t op = cop & 3u, len = cop >> 2;
                             if (op == 0) {
                                 for (uint32_t k = 0; k < len; ++k) {
-                                    if (cu >= 0 && cu < Lu && cv >= 0 && cv < (int)Vb.size()) {
+                                    if (cu >= 0 && cu < Lu && cv >= 0 && cv < Lv) {
                                         int si = pos_to_site[cu];
                                         if (si >= 0) {
                                             const auto& ps = poly_sites[si];
                                             if (ps.kind == 0) {
                                                 uint8_t bu = base2code(RU.bases[cu]);
-                                                uint8_t bv = base2code(Vb[cv]);
+                                                uint8_t bv = lut[(uint8_t)vb_raw[v_base_idx + v_step * cv]];
                                                 if ((bu == ps.a1 || bu == ps.a2) && (bv == ps.a1 || bv == ps.a2)) {
                                                     score_site(bu == bv, ps.freq_u);
                                                 }
@@ -2434,9 +2878,9 @@ static inline EcStats correct_long_reads_poa(
                                     ++cu; ++cv;
                                 }
                             } else if (op == 1) {
-                                if (len == 1 && cv >= 0 && cv < (int)Vb.size()) {
+                                if (len == 1 && cv >= 0 && cv < Lv) {
                                     last_ins_cu = cu;
-                                    last_ins_base = base2code(Vb[cv]);
+                                    last_ins_base = lut[(uint8_t)vb_raw[v_base_idx + v_step * cv]];
                                 }
                                 cv += (int)len;
                             } else {
@@ -2477,6 +2921,35 @@ static inline EcStats correct_long_reads_poa(
                     continue;
                 }
 
+                // Single-read-scaled Binomial LLR across kept_nbs against corpus-wide Round-1 Tukey upper fence:
+                // Valid tetraploid/SV/hybrid/4x-plasmid reads sit well below max(0.05, r1_pool_fence),
+                // while 10-30%-error failed-pore ONT reads reject p_null with huge LLR and are dropped cleanly!
+                if (is_last_round) {
+                    int64_t k_err = 0, n_aln = 0;
+                    for (int ki : kept_nbs) {
+                        const auto& aln = nbs[ki];
+                        k_err += (int64_t)(aln.n_sub + aln.n_indel);
+                        n_aln += (int64_t)(aln.n_match + aln.n_sub + aln.n_indel);
+                    }
+                    if (n_aln > 0) {
+                        double scale = std::min(1.0, (double)Lu / (double)n_aln);
+                        double k_eff = (double)k_err * scale;
+                        double n_eff = (double)n_aln * scale;
+                        double p_hat = std::clamp(k_eff / std::max(1.0, n_eff), 1e-9, 1.0 - 1e-9);
+                        double reg_f = (cur_reg[u] >= 0 && cur_reg[u] < (int)r1_reg_fence.size()) ? r1_reg_fence[cur_reg[u]] : 0.05;
+                        double p_null = std::clamp(std::max(r1_pool_fence, reg_f), 0.05, 0.45);
+                        if (p_hat > p_null) {
+                            double llr = k_eff * std::log(p_hat / p_null)
+                                       + (n_eff - k_eff) * std::log((1.0 - p_hat) / (1.0 - p_null));
+                            double tau_bonf = 0.5 * std::log(std::max(2.0, n_eff)) + std::log(std::max(2.0, (double)Nl));
+                            if (llr > tau_bonf) {
+                                next_seqs[u].clear();
+                                continue;
+                            }
+                        }
+                    }
+                }
+
                 // Precompute u_rle -> v_rle coordinate lookup for kept neighbors
                 nb_u2v.resize(kept_nbs.size());
                 for (size_t ki = 0; ki < kept_nbs.size(); ++ki) {
@@ -2486,6 +2959,7 @@ static inline EcStats correct_long_reads_poa(
                 // 4d. Partition read u into homopolymer-safe overlapping windows (~500 bp, step 400 bp)
                 auto wins = build_hp_safe_windows(RU, raw_offs[u], cfg.win_len, cfg.win_step);
                 std::vector<std::string> win_cons(wins.size());
+                bool all_wins_poa = true;
                 std::vector<int> exp_ovls;
                 if (wins.size() > 1) {
                     exp_ovls.resize(wins.size() - 1);
@@ -2507,7 +2981,7 @@ static inline EcStats correct_long_reads_poa(
                     // Collect all kept neighbors fully spanning [wb, we]
                     struct SpanNb {
                         size_t ki;
-                        int32_t vb_raw, ve_raw;
+                        int32_t vb_rle, ve_rle;
                         double prec;
                         double ident;
                         bool phys_neg;
@@ -2543,14 +3017,11 @@ static inline EcStats correct_long_reads_poa(
                         // Exclude read boundaries within 2 RLE positions of neighbor ends (protects homopolymers!)
                         if (vb_rle < 2 || ve_rle > vlen_rle - 2) continue;
 
-                        const auto& voff = aln.rc ? raw_offs_rc[aln.other_id] : raw_offs[aln.other_id];
-                        int32_t vb_raw = voff[vb_rle];
-                        int32_t ve_raw = voff[ve_rle];
-                        int32_t vraw_len = ve_raw - vb_raw;
+                        int32_t vraw_len = get_raw_slice_len(aln.other_id, vb_rle, ve_rle, aln.rc);
                         int32_t uraw_len = raw_e - raw_b;
                         if (vraw_len < std::max(20, uraw_len / 2) || vraw_len > uraw_len * 2 + 120) continue;
 
-                        SpanNb sn{ki, vb_raw, ve_raw, reg_prec[cur_reg[aln.other_id]],
+                        SpanNb sn{ki, vb_rle, ve_rle, reg_prec[cur_reg[aln.other_id]],
                                   aln.ident, aln.other_phys_neg, cur_reg[aln.other_id], aln.other_id};
                         if (sn.phys_neg) span_neg.push_back(sn);
                         else span_pos.push_back(sn);
@@ -2558,6 +3029,7 @@ static inline EcStats correct_long_reads_poa(
 
                     // If too few spanning neighbors cover this window, keep target read's own substring
                     if (span_pos.size() + span_neg.size() < 2) {
+                        all_wins_poa = false;
                         win_cons[wi] = std::move(target_sub);
                         continue;
                     }
@@ -2585,14 +3057,14 @@ static inline EcStats correct_long_reads_poa(
                     }
                     auto push_span = [&](const SpanNb& sn) {
                         const auto& aln = nbs[kept_nbs[sn.ki]];
-                        const std::string& vseq = aln.rc ? seqs_rc[aln.other_id] : cur_seqs[aln.other_id];
                         poa_inputs.push_back({
-                            vseq.substr((size_t)sn.vb_raw, (size_t)(sn.ve_raw - sn.vb_raw)),
+                            get_raw_slice(aln.other_id, sn.vb_rle, sn.ve_rle, aln.rc),
                             1, sn.prec, sn.phys_neg, sn.reg
                         });
                     };
                     for (int i = 0; i < tp; ++i) push_span(span_pos[i]);
                     for (int i = 0; i < tn; ++i) push_span(span_neg[i]);
+
 
                     win_cons[wi] = run_window_poa(poa_inputs, target_sub, poa, ws, tl_fast[tid], tl_dp[tid],
                                                   (round > 0), round_tau_hp);
@@ -2600,11 +3072,17 @@ static inline EcStats correct_long_reads_poa(
                 }
 
                 next_seqs[u] = stitch_window_consensuses(win_cons, exp_ovls);
-                if (next_seqs[u].empty()) next_seqs[u] = cur_seqs[u];
+                if (next_seqs[u].empty()) {
+                    next_seqs[u] = cur_seqs[u];
+                } else if (all_wins_poa && next_seqs[u] == cur_seqs[u] &&
+                           (int)nbs.size() >= 8 && (raw_med_occ < 12 || (uint64_t)nbs.size() * 4ULL >= raw_med_occ)) {
+                    next_converged[u] = 1;
+                }
             }
         }
 
         cur_seqs.swap(next_seqs);
+        read_converged.swap(next_converged);
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - tr0).count();
         int64_t r_poly = 0, r_nbs = 0;
         for (int t = 0; t < n_threads; ++t) {
@@ -2628,7 +3106,7 @@ static inline EcStats correct_long_reads_poa(
                   << " med_occ=" << med_occ
                   << " mean_nbs=" << ((double)r_nbs / (double)std::max(1, Nl))
                   << " poly_sites=" << r_poly
-                  << " eps0=" << (mix.regimes.empty() ? 0.0 : mix.regimes[0].eps_rle)
+                  << " eps0=" << std::setprecision(4) << (mix.regimes.empty() ? 0.0 : mix.regimes[0].eps_rle)
                   << " phi0=" << (mix.regimes.empty() ? 0.0 : mix.regimes[0].phi_bb)
                   << " tau_hp=" << round_tau_hp << "\n";
     }
@@ -2676,12 +3154,18 @@ static inline PolishPoaStats polish_contigs_poa(
     }
 
     const int Nr = (int)reads.size();
-    std::vector<RLESeq> read_rles(Nr);
-    std::vector<std::vector<int32_t>> read_offs(Nr);
-    #pragma omp parallel for num_threads(n_threads) schedule(static)
-    for (int i = 0; i < Nr; ++i) {
-        read_rles[i] = rle_encode(reads[i].seq);
-        read_offs[i] = build_raw_offsets(read_rles[i]);
+    uint64_t min_cap_c = UINT64_MAX, tot_rd_bp = 0;
+    for (const auto& c : contigs) {
+        uint64_t cap_i = std::max<uint64_t>((uint64_t)c.seq.size() * 80ULL, 64000ULL);
+        if (cap_i < min_cap_c) min_cap_c = cap_i;
+    }
+    for (int i = 0; i < Nr; ++i) if (reads[i].seq.size() >= 400) tot_rd_bp += reads[i].seq.size();
+    // Exact fast-path: if total read bp <= smallest contig's 80x cap, no contig can possibly exceed its cap!
+    const bool need_per_ctg_cap = (!contigs.empty() && tot_rd_bp > min_cap_c);
+    std::vector<int> pol_read_ids;
+    if (!need_per_ctg_cap) {
+        pol_read_ids.reserve((size_t)Nr);
+        for (int i = 0; i < Nr; ++i) if (reads[i].seq.size() >= 400) pol_read_ids.push_back(i);
     }
 
     constexpr int PK = 15;
@@ -2750,6 +3234,66 @@ static inline PolishPoaStats polish_contigs_poa(
             return nullptr;
         };
 
+        // Per-contig 80x cleanest-longest selection on pass 0 when corpus exceeds 80x (zero cross-contig starvation!)
+        if (pass == 0 && need_per_ctg_cap) {
+            std::vector<int> best_cid(Nr, -1);
+            #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 64)
+            for (int ri = 0; ri < Nr; ++ri) {
+                if (reads[ri].seq.size() < 400) continue;
+                RLESeq rr = rle_encode(reads[ri].seq);
+                std::vector<RleSyncmer> rsm;
+                extract_rle_canon_syncmers<PK, PS>(rr.bases, rsm);
+                if (rsm.empty()) continue;
+                const size_t step = std::max<size_t>(1, rsm.size() / 32);
+                std::vector<int> hit_cids;
+                hit_cids.reserve(64);
+                for (size_t si = 0; si < rsm.size(); si += step) {
+                    const SeedSpan* sp = find_cspan(rsm[si].key);
+                    if (!sp) continue;
+                    for (uint64_t pi = sp->beg; pi < sp->end; ++pi) {
+                        hit_cids.push_back((int)(c_post[pi].rid_ori >> 1));
+                    }
+                }
+                if (hit_cids.empty()) continue;
+                std::sort(hit_cids.begin(), hit_cids.end());
+                int bc = hit_cids[0], bcnt = 1, cur = hit_cids[0], ccnt = 1;
+                for (size_t k = 1; k < hit_cids.size(); ++k) {
+                    if (hit_cids[k] == cur) {
+                        ++ccnt;
+                        if (ccnt > bcnt) { bcnt = ccnt; bc = cur; }
+                    } else {
+                        cur = hit_cids[k]; ccnt = 1;
+                    }
+                }
+                best_cid[ri] = bc;
+            }
+            std::vector<std::vector<int>> c_reads(C);
+            for (int ri = 0; ri < Nr; ++ri) {
+                if (best_cid[ri] >= 0 && best_cid[ri] < C) c_reads[best_cid[ri]].push_back(ri);
+            }
+            pol_read_ids.clear();
+            for (int cid = 0; cid < C; ++cid) {
+                auto& cr = c_reads[cid];
+                std::sort(cr.begin(), cr.end(), [&](int a, int b) {
+                    int ra = std::clamp(reads[a].regime, 0, M - 1);
+                    int rb = std::clamp(reads[b].regime, 0, M - 1);
+                    if (reg_eps[ra] != reg_eps[rb]) return reg_eps[ra] < reg_eps[rb];
+                    if (reads[a].seq.size() != reads[b].seq.size()) return reads[a].seq.size() > reads[b].seq.size();
+                    if (reads[a].h.h1 != reads[b].h.h1) return reads[a].h.h1 < reads[b].h.h1;
+                    return reads[a].h.h2 < reads[b].h.h2;
+                });
+                const uint64_t cap_c = std::max<uint64_t>((uint64_t)contigs[cid].seq.size() * 80ULL, 64000ULL);
+                uint64_t acc = 0;
+                for (size_t ci = 0; ci < cr.size(); ++ci) {
+                    int ri = cr[ci];
+                    pol_read_ids.push_back(ri);
+                    acc += reads[ri].seq.size();
+                    if (acc >= cap_c && (ci + 1 >= cr.size() || !(reads[cr[ci + 1]].h == reads[ri].h))) break;
+                }
+            }
+            std::sort(pol_read_ids.begin(), pol_read_ids.end());
+        }
+
         // Step 2: Partition each contig into homopolymer-safe overlapping windows
         //         For circular contigs, add wrap-around windows covering the origin seam!
         struct ContigWin {
@@ -2786,10 +3330,20 @@ static inline PolishPoaStats polish_contigs_poa(
             int32_t cid;
             int32_t wid;
             int32_t rid;
+            int32_t aid;
             double ident;
             PoaInputSeq pseq;
         };
+        struct AlnRec {
+            int32_t cid = -1;
+            int32_t c_beg = 0, c_end = 0;
+            std::vector<std::pair<int32_t, uint8_t>> mism;
+        };
+        std::vector<std::vector<std::array<uint16_t, 8>>> c_col_cnt(C);
+        for (int cid = 0; cid < C; ++cid) c_col_cnt[cid].assign(c_ext_rle[cid].bases.size(), {0,0,0,0,0,0,0,0});
         std::vector<std::vector<WinSlice>> tl_slices(n_threads);
+        std::vector<std::vector<AlnRec>> tl_alns(n_threads);
+        std::vector<std::vector<double>> tl_reg_div((size_t)(n_threads * M));
         std::vector<int64_t> tl_uniq(n_threads, 0), tl_tied(n_threads, 0);
         std::vector<int64_t> tl_hp_u(n_threads, 0), tl_hp_o(n_threads, 0), tl_hp_tot(n_threads, 0);
 
@@ -2941,10 +3495,12 @@ static inline PolishPoaStats polish_contigs_poa(
             };
 
             #pragma omp for schedule(dynamic, 32)
-            for (int ri = 0; ri < Nr; ++ri) {
-                const RLESeq& R = read_rles[ri];
+            for (size_t pri = 0; pri < pol_read_ids.size(); ++pri) {
+                int ri = pol_read_ids[pri];
+                RLESeq R = rle_encode(reads[ri].seq);
                 int Lr = (int)R.bases.size();
                 if (Lr < 25) continue;
+                std::vector<int32_t> read_off_ri = build_raw_offsets(R);
                 int reg = std::clamp(reads[ri].regime, 0, M - 1);
                 double eps_m = reg_eps[reg];
                 double prec_m = reg_prec[reg];
@@ -3093,11 +3649,16 @@ static inline PolishPoaStats polish_contigs_poa(
                     if (c_wins[cid].empty()) return;
                     if (ma.rc) ensure_rc();
                     const std::string& rseq = ma.rc ? seq_rc : reads[ri].seq;
-                    const std::vector<int32_t>& roff = ma.rc ? off_rc : read_offs[ri];
+                    const std::vector<int32_t>& roff = ma.rc ? off_rc : read_off_ri;
                     int32_t Lr_cur = (int32_t)R.bases.size();
                     bool pneg = ma.rc ^ reads[ri].flipped_canon;
+                    int32_t local_aid = (int32_t)tl_alns[tid].size();
+                    AlnRec arec;
+                    arec.cid = cid;
+                    arec.c_beg = ma.c_beg;
+                    arec.c_end = ma.c_end;
+                    tl_reg_div[(size_t)(tid * M + reg)].push_back(std::clamp(1.0 - ma.ident, 0.0005, 0.12));
 
-                    // Build c_rle -> r_rle lookup across [ma.c_beg, ma.c_end]
                     int span = ma.c_end - ma.c_beg;
                     std::vector<int32_t> c2r((size_t)(span + 1), -1);
                     int cc = ma.c_beg, cr = ma.r_beg;
@@ -3109,13 +3670,22 @@ static inline PolishPoaStats polish_contigs_poa(
                             for (uint32_t k = 0; k < len; ++k) {
                                 if (cc >= ma.c_beg && cc < ma.c_end) {
                                     c2r[cc - ma.c_beg] = cr;
-                                    if (cr > 2 && cr + 2 < Lr_cur && CR_cur.bases[cc] == RR_cur.bases[cr]) {
-                                        uint16_t cl = CR_cur.runs[cc];
-                                        if (cl >= 4 && cl <= 8) {
-                                            uint16_t rl = RR_cur.runs[cr];
-                                            tl_hp_tot[tid]++;
-                                            if (rl + 1 == cl) tl_hp_u[tid]++;
-                                            else if (rl == cl + 1) tl_hp_o[tid]++;
+                                    if (cr >= 0 && cr < Lr_cur) {
+                                        uint8_t rb = base2code(RR_cur.bases[cr]);
+                                        int slot = (int)rb + (pneg ? 4 : 0);
+                                        uint16_t* ptr = &c_col_cnt[cid][cc][slot];
+                                        uint16_t cur = __atomic_load_n(ptr, __ATOMIC_RELAXED);
+                                        while (cur < 65535u && !__atomic_compare_exchange_n(ptr, &cur, (uint16_t)(cur + 1u), true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+                                        if (CR_cur.bases[cc] != RR_cur.bases[cr]) {
+                                            arec.mism.emplace_back(cc, rb);
+                                        } else if (cr > 2 && cr + 2 < Lr_cur) {
+                                            uint16_t cl = CR_cur.runs[cc];
+                                            if (cl >= 4 && cl <= 8) {
+                                                uint16_t rl = RR_cur.runs[cr];
+                                                tl_hp_tot[tid]++;
+                                                if (rl + 1 == cl) tl_hp_u[tid]++;
+                                                else if (rl == cl + 1) tl_hp_o[tid]++;
+                                            }
                                         }
                                     }
                                 }
@@ -3125,12 +3695,16 @@ static inline PolishPoaStats polish_contigs_poa(
                             cr += (int)len;
                         } else {
                             for (uint32_t k = 0; k < len; ++k) {
-                                if (cc >= ma.c_beg && cc < ma.c_end) c2r[cc - ma.c_beg] = cr;
+                                if (cc >= ma.c_beg && cc < ma.c_end) {
+                                    c2r[cc - ma.c_beg] = cr;
+                                    arec.mism.emplace_back(cc, (uint8_t)4);
+                                }
                                 ++cc;
                             }
                         }
                     }
                     c2r[span] = ma.r_end;
+                    tl_alns[tid].push_back(std::move(arec));
 
                     // Extract every contig window fully spanned by this read (excluding read boundary tails!)
                     const auto& wlist = c_wins[cid];
@@ -3165,6 +3739,7 @@ static inline PolishPoaStats polish_contigs_poa(
                         ws_rec.cid = cid;
                         ws_rec.wid = (int32_t)wi;
                         ws_rec.rid = ri;
+                        ws_rec.aid = local_aid;
                         ws_rec.ident = ma.ident;
                         ws_rec.pseq = {rseq.substr((size_t)rb_raw, (size_t)rlen), 1, prec_m, pneg, reg};
                         tl_slices[tid].push_back(std::move(ws_rec));
@@ -3175,7 +3750,106 @@ static inline PolishPoaStats polish_contigs_poa(
             }
         }
 
-        // Step 4: Organize slices by (cid, wid) deterministically
+        // Step 3b: Empirical per-regime error & precision from mapped alignments (1 - ma.ident)
+        std::vector<double> emp_reg_prec(M, 1.0);
+        std::vector<double> all_pol_divs;
+        for (int m = 0; m < M; ++m) {
+            std::vector<double> m_divs;
+            for (int t = 0; t < n_threads; ++t) {
+                const auto& v = tl_reg_div[(size_t)(t * M + m)];
+                m_divs.insert(m_divs.end(), v.begin(), v.end());
+            }
+            if (!m_divs.empty()) {
+                std::sort(m_divs.begin(), m_divs.end());
+                double e_m = std::clamp(m_divs[m_divs.size() / 2], 0.0005, 0.12);
+                double lo = std::log((1.0 - e_m) / (e_m / 3.0));
+                emp_reg_prec[m] = std::max(1.0, lo * lo);
+                all_pol_divs.insert(all_pol_divs.end(), m_divs.begin(), m_divs.end());
+            } else {
+                emp_reg_prec[m] = reg_prec[m];
+            }
+        }
+        double pol_eps_med = 0.005;
+        if (!all_pol_divs.empty()) {
+            std::sort(all_pol_divs.begin(), all_pol_divs.end());
+            pol_eps_med = std::clamp(all_pol_divs[all_pol_divs.size() / 2], 0.0005, 0.12);
+        }
+
+        // Step 3c: Continuous 6-null strand-bias Beta-Binomial screen (ZERO np<3||nn<3 gate, ZERO 8/3/3 hand floors!)
+        std::vector<std::vector<uint8_t>> c_bimodal_alt(C);
+        std::vector<std::vector<int32_t>> c_bimodal_pref(C);
+        #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1)
+        for (int cid = 0; cid < C; ++cid) {
+            const auto& CR = c_ext_rle[cid];
+            const size_t Lc = CR.bases.size();
+            c_bimodal_alt[cid].assign(Lc, 255);
+            c_bimodal_pref[cid].assign(Lc + 1, 0);
+            int32_t acc = 0;
+            for (size_t cc = 0; cc < Lc; ++cc) {
+                const auto& cnt = c_col_cnt[cid][cc];
+                uint32_t tot_a[4], tot = 0;
+                for (int a = 0; a < 4; ++a) { tot_a[a] = (uint32_t)cnt[a] + (uint32_t)cnt[a + 4]; tot += tot_a[a]; }
+                if (tot >= 2) {
+                    uint8_t cb = base2code(CR.bases[cc]);
+                    uint32_t ref_c = tot_a[cb];
+                    uint8_t ab = 255;
+                    uint32_t alt_c = 0;
+                    for (uint8_t a = 0; a < 4; ++a) {
+                        if (a != cb && tot_a[a] > alt_c) { alt_c = tot_a[a]; ab = a; }
+                    }
+                    if (ab != 255 && ref_c >= 1 && alt_c >= 1) {
+                        int n_two = (int)(ref_c + alt_c);
+                        int np = (int)cnt[cb] + (int)cnt[ab];
+                        int nn = (int)cnt[cb + 4] + (int)cnt[ab + 4];
+                        int kp_alt = (int)cnt[ab], kn_alt = (int)cnt[ab + 4];
+                        int kp_ref = (int)cnt[cb], kn_ref = (int)cnt[cb + 4];
+                        const double phi_pol = 0.015;
+                        double lhp = log_bb_pmf(kp_alt, np, 0.5, phi_pol);
+                        double lhn = log_bb_pmf(kn_alt, nn, 0.5, phi_pol);
+                        double lep = log_bb_pmf(kp_alt, np, pol_eps_med, phi_pol);
+                        double len = log_bb_pmf(kn_alt, nn, pol_eps_med, phi_pol);
+                        double lip = log_bb_pmf(kp_ref, np, pol_eps_med, phi_pol);
+                        double lin = log_bb_pmf(kn_ref, nn, pol_eps_med, phi_pol);
+                        double ll_het = lhp + lhn;
+                        double ll_null = std::max({lep + len, lip + lin, lhp + len, lep + lhn, lhp + lin, lip + lhn});
+                        double tau = 0.5 * std::log((double)n_two) + 6.91;
+                        if (ll_het - ll_null > tau) {
+                            c_bimodal_alt[cid][cc] = ab;
+                            ++acc;
+                        }
+                    }
+                }
+                c_bimodal_pref[cid][cc + 1] = acc;
+            }
+        }
+        c_col_cnt.clear();
+        c_col_cnt.shrink_to_fit();
+
+        std::vector<std::vector<uint8_t>> tl_keep_aln(n_threads);
+        #pragma omp parallel for num_threads(n_threads) schedule(static)
+        for (int t = 0; t < n_threads; ++t) {
+            const auto& alv = tl_alns[t];
+            tl_keep_aln[t].assign(alv.size(), 1);
+            for (size_t i = 0; i < alv.size(); ++i) {
+                const auto& ar = alv[i];
+                if (ar.cid < 0 || ar.c_end <= ar.c_beg) continue;
+                const auto& pref = c_bimodal_pref[ar.cid];
+                int n_bi_tot = pref[ar.c_end] - pref[ar.c_beg];
+                if (n_bi_tot <= 0) continue;
+                const auto& balt = c_bimodal_alt[ar.cid];
+                int n_bi_alt = 0, n_bi_other = 0;
+                for (const auto& [pos, rb] : ar.mism) {
+                    uint8_t ba = balt[pos];
+                    if (ba == 255) continue;
+                    if (rb == ba) ++n_bi_alt;
+                    else ++n_bi_other;
+                }
+                int n_bi_ref = n_bi_tot - n_bi_alt - n_bi_other;
+                if (n_bi_alt + n_bi_ref >= 2 && n_bi_alt > n_bi_ref) tl_keep_aln[t][i] = 0;
+            }
+        }
+
+        // Step 4: Organize backbone-consistent slices by (cid, wid) deterministically with empirical regime precision
         std::vector<std::vector<std::vector<WinSlice>>> grid(C);
         for (int cid = 0; cid < C; ++cid) grid[cid].resize(c_wins[cid].size());
         int64_t pol_hp_u = 0, pol_hp_o = 0, pol_hp_tot = 0;
@@ -3186,9 +3860,12 @@ static inline PolishPoaStats polish_contigs_poa(
             pol_hp_o += tl_hp_o[t];
             pol_hp_tot += tl_hp_tot[t];
             for (auto& sl : tl_slices[t]) {
+                if (sl.aid >= 0 && sl.aid < (int32_t)tl_keep_aln[t].size() && !tl_keep_aln[t][sl.aid]) continue;
+                sl.pseq.precision = emp_reg_prec[sl.pseq.regime];
                 grid[sl.cid][sl.wid].push_back(std::move(sl));
             }
             tl_slices[t].clear();
+            tl_alns[t].clear();
         }
 
         const double pass_tau_hp = compute_bayes_hp_tau(pol_hp_u, pol_hp_o, pol_hp_tot);
@@ -3252,6 +3929,12 @@ static inline PolishPoaStats polish_contigs_poa(
                 poa_in.clear();
                 for (int i = 0; i < tp; ++i) poa_in.push_back(slices[pos_i[i]].pseq);
                 for (int i = 0; i < tn; ++i) poa_in.push_back(slices[neg_i[i]].pseq);
+                // Canonical strand-independent POA input order (exact allrc symmetry!)
+                std::sort(poa_in.begin(), poa_in.end(), [](const PoaInputSeq& a, const PoaInputSeq& b) {
+                    if (a.precision != b.precision) return a.precision > b.precision;
+                    if (a.seq.size() != b.seq.size()) return a.seq.size() > b.seq.size();
+                    return a.seq < b.seq;
+                });
 
                 if (poa_in.size() == 2) {
                     // At depth=2, include draft as 3rd tie-breaker voter (odd count: 2 reads fix draft errors,

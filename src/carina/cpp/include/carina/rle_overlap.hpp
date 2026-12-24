@@ -21,19 +21,7 @@ enum class OvlType : uint8_t {
     INTERNAL_BREAK = 3
 };
 
-// Compact RLE edit operation on query template u's RLE coordinate space:
-// Only stores deviations from exact base match, plus we can reconstruct v's aligned base & run-length at any u_pos!
-struct RLEEdit {
-    int32_t u_pos;     // position on u's RLE sequence
-    uint8_t op;        // 0 = sub (v has base `base`), 1 = del in v (gap at u_pos), 2 = ins in v (base inserted before u_pos)
-    uint8_t base;      // 0..3 (A,C,G,T) for sub/ins
-    uint16_t v_run;    // run length in v
-};
-
-// Actually, to reconstruct v's run-length at EVERY aligned u_pos cleanly (needed for MAP RLE consensus!),
-// storing per-overlap compact alignment cigar (RLE-encoded ops: M/X/I/D) takes ~10-50 bytes per HiFi overlap
-// and ~200-500 bytes per ONT overlap -> ~5-10 MB total for 20k overlaps!
-// Even cleaner: CigarOp packed in uint32_t: (len << 2) | op  where op: 0=M/X, 1=I(in v, advance v), 2=D(in v, advance u)
+// Compact per-overlap alignment CIGAR: packed uint32_t (len << 2) | op where op: 0=M/X, 1=I(advance v), 2=D(advance u)
 struct Overlap {
     int32_t u = -1;
     int32_t v = -1;
@@ -387,6 +375,4 @@ static inline void banded_xdrop_extend(
     }
 }
 
-// Discover all RLE overlaps (dovetail, containment, and internal-break chimera/SV evidence)
-// via RLE Syncmer Order-2 Randstrobes + Exact Banded RLE Alignment + Null Calibration
 } // namespace carina

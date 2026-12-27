@@ -1,13 +1,17 @@
 #pragma once
+#include "carina/v10/alignment.hpp"
+#include "carina/v10/aln_pieces.hpp"
 #include "carina/v10/edit_band.hpp"
 
 #include "carina/v10/hpc_seed.hpp"
-#include "carina/carina_ec_poa.hpp"
-#include "carina/bethe_potts_phase.hpp"
-#include "carina/carina_ext_ec_ovl.hpp"
-#include "carina/em_regime.hpp"
+#include "carina/v10/length_places.hpp"
+#include "carina/v10/read_breaks.hpp"
+#include "carina/v10/same_place.hpp"
+#include "carina/v10/site_law.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <bit>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -16,11 +20,16 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <numeric>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 namespace carina::v10 {
+
+constexpr int kTipMargin = 40; // runs at either end of an alignment that do not count (as many as the extension may add in error)
+constexpr int kMinReads = 6;   // over a place at which copies are told apart
 
 // =============================================================================
 // 1. Compact Inverse-Occurrence-Weighted Seed Hit (24 bytes, exact integer sort)
@@ -45,6 +54,12 @@ struct WeightedHit {
             w,
             d
         };
+    }
+
+    static inline WeightedHit weighted(uint32_t v, uint8_t rc, int32_t up, int32_t vp, uint32_t w) noexcept {
+        WeightedHit h = make(v, rc, up, vp, 1u);
+        h.inv_w = w;
+        return h;
     }
 
     inline uint32_t v() const noexcept { return (uint32_t)(k1 >> 33); }
@@ -177,6 +192,17 @@ public:
         }
         return g;
     }
+    // Where the other read begins on this one, according to its first hit and to its last.
+    std::pair<int32_t, int32_t> ends(size_t first, size_t end) const {
+        size_t lo = first, hi = first;
+        for (size_t j = first + 1; j < end; ++j) { if (axes[j].lo < axes[lo].lo) lo = j; if (axes[j].hi > axes[hi].hi) hi = j; }
+        return {-axes[lo].diag(), -axes[hi].diag()};
+    }
+    // The runs [from, to) of this read, of `of` runs, that the other one, of `length` runs, lies over according to these.
+    std::pair<int32_t, int32_t> over(size_t first, size_t end, int32_t of, int32_t length) const {
+        const auto [begins, at_end] = ends(first, end);
+        return {std::max(0, begins), std::min(of, length + at_end)};
+    }
     // The sampled u-v values are non-increasing. The upper median in
     // ascending order is the lower middle index in this reversed order.
     int32_t sampled_median(size_t i, size_t count, size_t step) const noexcept {
@@ -233,13 +259,240 @@ struct AlnScratchV10 {
     std::vector<std::pair<int32_t, int32_t>> chain;
     std::vector<int> dp, prev;
     edit_band::Scratch band;
-    std::vector<uint32_t> rev_ops, lcig, rcig, seg_cig;
+    std::vector<uint32_t> rev_ops, lcig, rcig, seg_cig, settled;
+    struct Part { int a0, b0, a1, b1, least, most, low, high; }; // of both reads; how far its gaps can be moved; its diagonals
+    std::vector<Part> parts;
+    std::vector<char> of_u, of_v; // letters of their runs
 };
 
 static inline void append_cigar_v10(std::vector<uint32_t>& cigar, uint32_t op, uint32_t len) {
     if (len == 0) return;
     if (!cigar.empty() && (cigar.back() & 3u) == op) cigar.back() += (len << 2);
     else cigar.push_back((len << 2) | op);
+}
+
+// What two reads have in common is worth as much as it tells. Where two bases alternate (ATATAT...) the next one tells nothing, any two such
+// stretches look alike, and only the lengths of the runs tell whether they are the same. So a run counts two points if its base could not
+// be foreseen, as in an extension; and one more if both have the same length, or three less.
+struct LengthsDisagree {
+    static constexpr int kBlock = 32;
+    static bool foreseen(const char* s, int i) { return i >= 2 && s[i] == s[i - 2]; }
+    static int worth(const carina::RLESeq& u, const carina::RLESeq& v, int a, int b) {
+        return (foreseen(u.bases.data(), a) ? 0 : 2) + (u.runs[(size_t)a] == v.runs[(size_t)b] ? 1 : -3);
+    }
+    int top = 0, now = 0, low = 0; // points up to here: the most, the last, and the least since the most
+    int from = 0, to = 0;          // where they were the most, and the least
+
+    void begin(int a) { top = now = low = 0; from = to = a; }
+    // Goes on over n runs with the same bases, from a in u and b in v; visit(from, to) for every stretch over which more than `drop` is lost.
+    template <class Visit>
+    void over(const carina::RLESeq& u, const carina::RLESeq& v, int a, int b, int n, int drop, const Visit& visit) {
+        const uint16_t* const ru = u.runs.data() + a;
+        const uint16_t* const rv = v.runs.data() + b;
+        for (int k = 0; k < n; ) {
+            if (now == top && k + kBlock <= n) {
+                int other = 0;
+                for (int q = k; q < k + kBlock; ++q) other += ru[q] != rv[q];
+                if (4 * other <= kBlock) { // all of them together lose nothing. And the last ones?
+                    int sum = 0, least = 0, at = k + kBlock;
+                    for (int q = at; other > 0 && sum - 3 * other < least; ) {
+                        --q;
+                        other -= ru[q] != rv[q];
+                        sum += worth(u, v, a + q, b + q);
+                        if (sum < least) { least = sum; at = q; }
+                    }
+                    k += kBlock;
+                    top = 0;
+                    now = low = least;
+                    from = a + at;
+                    to = a + k;
+                    continue;
+                }
+            }
+            for (const int some = std::min(n, k + 8); k < n && (now < top || k < some); ++k) {
+                now += worth(u, v, a + k, b + k);
+                if (now < low) { low = now; to = a + k + 1; }
+                const bool lost = top - low > drop;
+                if (now >= top || (lost && now - low > drop)) {
+                    if (lost) visit(from, to);
+                    top = low = now;
+                    from = to = a + k + 1;
+                }
+            }
+        }
+    }
+    template <class Visit>
+    void end(int drop, const Visit& visit) { if (top - low > drop) visit(from, to); }
+};
+constexpr int kXdrop = 54; // an alignment ends where it loses more points
+
+// Reads with the same sequence have to be aligned to a third one in the same way, or else they seem to differ wherever that one has an
+// error. Often several alignments are equally good, and which of them is found depends on where the seeds are and from which side an end
+// was aligned. So all that lies between two matches of kSure runs, which are in every good alignment, is aligned once more, always from
+// the same side; and with it as much beside it as a gap can be moved over within a repeat. A gap comes to lie where the runs beside it have
+// the same lengths: every run is two letters, its base and its base with its length, so another length costs half as much as another base.
+// Where the lengths disagree although the bases are the same, the reads may be out of step.
+static inline void settle_ties(const carina::RLESeq& RU, const carina::RLESeq& RV, carina_ext::FastAln& out, AlnScratchV10& sc) {
+    constexpr int kSure = 64;
+    const char* const A = RU.bases.data();
+    const char* const B = RV.bases.data();
+    using Part = AlnScratchV10::Part;
+    auto& parts = sc.parts; // to align anew
+    parts.clear();
+    auto begin = [](int a, int b) { return Part{a, b, a, b, INT32_MAX, INT32_MIN, a - b, a - b}; };
+    int a = out.u_beg, b = out.v_beg;
+    Part x = begin(a, b);
+    auto finish = [&](int to_a, int to_b) {
+        const int m = to_a - x.a0, n = to_b - x.b0;
+        if (m == n && m <= 1) return; // nothing, or one run replaced
+        const int from = x.a0 - x.b0, to = to_a - to_b; // the diagonals before and after it
+        x.a0 = std::max(out.u_beg, std::min(x.a0, x.least) - 1);
+        x.b0 = x.a0 - from;
+        x.a1 = std::min(out.u_end, std::max(to_a, x.most) + 1);
+        while (!parts.empty() && parts.back().a1 >= x.a0) {
+            const Part y = parts.back(); // further to the left the path is on the diagonal before that one
+            x.a0 = std::min(x.a0, y.a0);
+            x.b0 = x.a0 - (y.a0 - y.b0);
+            x.a1 = std::max(x.a1, y.a1);
+            x.low = std::min(x.low, y.low);
+            x.high = std::max(x.high, y.high);
+            parts.pop_back();
+        }
+        x.b1 = x.a1 - to;
+        parts.push_back(x);
+    };
+    auto matched = [&](size_t i) { return i < out.cigar.size() && (out.cigar[i] & 3u) == 0u ? (int)(out.cigar[i] >> 2) : 0; };
+    LengthsDisagree lengths;
+    for (size_t i = 0; i < out.cigar.size(); ++i) {
+        const uint32_t c = out.cigar[i];
+        const int n = (int)(c >> 2);
+        if ((c & 3u) == 0u) {
+            for (const int end = a + n; a < end; ++a, ++b) {
+                int at = a;
+                const int diagonal = a - b;
+                while (a < end && A[a] == B[b]) { ++a; ++b; }
+                auto sure = [&](int to) { // from `at` on
+                    if (to - at < kSure) return;
+                    finish(at, at - diagonal);
+                    x = begin(to, to - diagonal);
+                };
+                if (a - at >= kSure) {
+                    auto out_of_step = [&](int from, int to) { // as far as it could be
+                        while (from > at && LengthsDisagree::foreseen(A, from - 1)) --from;
+                        while (to < a && LengthsDisagree::foreseen(A, to)) ++to;
+                        sure(from);
+                        at = to;
+                    };
+                    lengths.begin(at);
+                    lengths.over(RU, RV, at, at - diagonal, a - at, kXdrop, out_of_step);
+                    lengths.end(kXdrop, out_of_step);
+                    sure(a);
+                }
+                if (a == end) break;
+            }
+            continue;
+        }
+        const int at = a, at_b = b;
+        ((c & 3u) == 1u ? b : a) += n;
+        // The gap could as well be so much further on or so much before: that takes runs from the one diagonal to the other.
+        for (int k = 0, lost = 0; lost < 3 && k < matched(i + 1); ++k) {
+            lost += (A[a + k] == B[b + k]) - (A[at + k] == B[at_b + k]);
+            if (lost <= 0) x.most = std::max(x.most, a + k + 1);
+        }
+        for (int k = 1, lost = 0; lost < 3 && k <= matched(i - 1); ++k) { // there is none before the first
+            lost += (A[at - k] == B[at_b - k]) - (A[a - k] == B[b - k]);
+            if (lost <= 0) x.least = std::min(x.least, at - k);
+        }
+        x.low = std::min(x.low, a - b);
+        x.high = std::max(x.high, a - b);
+    }
+    finish(a, b);
+    if (parts.empty()) return;
+
+    auto letters = [](const carina::RLESeq& s, int from, int to, std::vector<char>& w) {
+        w.resize(2 * (size_t)(to - from));
+        for (int k = from; k < to; ++k) {
+            const int base = std::min<int>(carina::base2code(s.bases[(size_t)k]), 4), run = std::min<int>(s.runs[(size_t)k], 48);
+            w[2 * (size_t)(k - from)] = (char)(1 + base);
+            w[2 * (size_t)(k - from) + 1] = (char)(6 + base + 5 * run);
+        }
+    };
+    sc.settled.clear();
+    a = out.u_beg;
+    for (const Part& p : parts) {
+        append_cigar_v10(sc.settled, 0, (uint32_t)(p.a0 - a));
+        const int m = p.a1 - p.a0, n = p.b1 - p.b0, first = p.a0 - p.b0;
+        letters(RU, p.a0, p.a1, sc.of_u);
+        letters(RV, p.b0, p.b1, sc.of_v);
+        edit_band::fill<false>(sc.of_u.data(), 2 * m, sc.of_v.data(), 2 * n, 2 * std::min(std::max(m, n), std::max(p.high - first, first - p.low) + 16), false, 0, sc.band);
+        sc.rev_ops.clear();
+        int to_i = m, to_j = n; // what lies behind here is done
+        auto up_to = [&](int i, int j) { // runs i and j are aligned; between them and what is done some may be left over in either read
+            const int k = to_i - i - 1, l = to_j - j - 1;
+            sc.rev_ops.insert(sc.rev_ops.end(), (size_t)std::min(k, l), 0u);
+            sc.rev_ops.insert(sc.rev_ops.end(), (size_t)std::abs(k - l), k > l ? 2u : 1u);
+            to_i = i;
+            to_j = j;
+        };
+        for (int i = 2 * m, j = 2 * n; i > 0 && j > 0; ) {
+            const uint8_t way = sc.band.direction(i, j);
+            if (way == 0 && (i & 1) && (j & 1)) { up_to(i / 2, j / 2); sc.rev_ops.push_back(0u); } // both are the bases of their runs
+            i -= way != 2;
+            j -= way != 1;
+        }
+        up_to(-1, -1);
+        for (size_t k = sc.rev_ops.size(); k-- > 0;) append_cigar_v10(sc.settled, sc.rev_ops[k], 1);
+        a = p.a1;
+    }
+    append_cigar_v10(sc.settled, 0, (uint32_t)(out.u_end - a));
+    out.cigar.swap(sc.settled);
+}
+
+// If the lengths of runs still disagree somewhere, the reads have different sequences there although the bases look alike, and the alignment
+// ends. The longest piece is left.
+static inline void end_where_lengths_disagree(const carina::RLESeq& RU, const carina::RLESeq& RV, carina_ext::FastAln& out, AlnScratchV10& sc) {
+    int best_from = out.u_beg, best_to = out.u_beg, from = out.u_beg;
+    bool cut = false;
+    auto piece = [&](int to) { if (to - from > best_to - best_from) { best_from = from; best_to = to; } };
+    auto apart = [&](int lo, int hi) { piece(lo); from = hi; cut = true; };
+    LengthsDisagree lengths;
+    int a = out.u_beg, b = out.v_beg;
+    lengths.begin(a);
+    for (const uint32_t c : out.cigar) {
+        const int n = (int)(c >> 2);
+        if ((c & 3u) == 1u) { b += n; continue; }
+        if ((c & 3u) == 2u) { a += n; continue; }
+        for (const int end = a + n; a < end; ++a, ++b) {
+            const int at = a, diagonal = a - b;
+            while (a < end && RU.bases[(size_t)a] == RV.bases[(size_t)b]) { ++a; ++b; }
+            lengths.over(RU, RV, at, at - diagonal, a - at, kXdrop, apart);
+            if (a == end) break;
+        }
+    }
+    lengths.end(kXdrop, apart);
+    if (!cut) return;
+    piece(out.u_end);
+    sc.settled.clear();
+    a = out.u_beg;
+    b = out.v_beg;
+    int v_from = b, v_to = b;
+    for (const uint32_t c : out.cigar) { // both ends of the piece are matches
+        const int n = (int)(c >> 2);
+        const uint32_t op = c & 3u;
+        if (op == 1u) { if (a > best_from && a < best_to) append_cigar_v10(sc.settled, op, (uint32_t)n); b += n; continue; }
+        const int lo = std::max(a, best_from), hi = std::min(a + n, best_to);
+        if (lo < hi) {
+            append_cigar_v10(sc.settled, op, (uint32_t)(hi - lo));
+            if (op == 0u) { if (lo == best_from) v_from = b + lo - a; v_to = b + hi - a; }
+        }
+        a += n;
+        if (op == 0u) b += n;
+    }
+    out.u_beg = best_from;
+    out.u_end = best_to;
+    out.v_beg = v_from;
+    out.v_end = v_to;
+    out.cigar.swap(sc.settled);
 }
 
 static inline bool banded_nw_v10(
@@ -287,10 +540,8 @@ static inline bool banded_nw_v10(
 
     const int diff_l = std::abs(la - lb);
     const int bw = std::max(extra_band, diff_l + 12);
-    constexpr int kMaxDpSpan = 2000; // max trimmed unanchored DP gap length (du==dv exits via memcmp above)
     constexpr int kMaxBand = 128;    // max DP half-band width (matches caller cap)
-    if (la > kMaxDpSpan || lb > kMaxDpSpan || bw > kMaxBand || diff_l > bw) return false;
-    if (diff_l > 32 && (la > 1000 || lb > 1000)) return false;
+    if (bw > kMaxBand || diff_l > bw) return false;
 
     edit_band::fill<false>(A, la, B, lb, bw, false, 0, sc.band);
 
@@ -346,9 +597,7 @@ static inline void xdrop_end_v10(
     int pa = 0, pb = 0;
     constexpr int kMaxDpChunk = 1200; // per-step banded X-drop extension window
     constexpr int kBand = 36;         // X-drop half-band width
-    constexpr int kXdrop = 54;        // X-drop termination threshold
-    constexpr int kMaxTotalDp = 4800; // cumulative DP budget to cap divergent tails
-    int used_dp = 0;
+    bool again = false;               // did the score drop so far that the band has been laid anew?
 
     while (pa < la && pb < lb) {
         int eq = walk_exact(pa, pb);
@@ -358,7 +607,7 @@ static inline void xdrop_end_v10(
             pa += eq;
             pb += eq;
         }
-        if (pa >= la || pb >= lb || used_dp >= kMaxTotalDp) break;
+        if (pa >= la || pb >= lb) break;
 
         // Fast 1-substitution bridge when followed by >= 12 exact matches (avoids DP on isolated SNPs).
         if (pa + 13 <= la && pb + 13 <= lb && walk_exact(pa + 1, pb + 1) >= 12) {
@@ -375,9 +624,11 @@ static inline void xdrop_end_v10(
         const char* b0 = B + (reverse_dir ? lb - pb - rem_b : pb);
         const auto end = sc.band.extension.run(a0, rem_a, b0, rem_b, kBand,
                                                reverse_dir, kXdrop);
-        const int best_i = end.i, best_j = end.j, rows_done = end.rows;
-        used_dp += rows_done;
-        if (best_i == 0 && best_j == 0) break;
+        const int best_i = end.i, best_j = end.j;
+        // If the score drops the reads part there, or the path has left the band, as it can among many errors. Then it goes on from the
+        // best point with the band around it, and gains more than was lost.
+        if ((best_i == 0 && best_j == 0) || (again && end.score < kXdrop)) break;
+        again = end.rows < std::min(rem_a, rem_b + kBand);
 
         sc.rev_ops.clear();
         int ci = best_i, cj = best_j;
@@ -399,8 +650,6 @@ static inline void xdrop_end_v10(
         }
         pa += best_i;
         pb += best_j;
-        // Stop if X-drop triggered before reaching the edge of the DP chunk.
-        if (best_i < rem_a && best_j < rem_b) break;
     }
 
     ext_a = pa;
@@ -414,6 +663,14 @@ static inline void xdrop_end_v10(
     }
 }
 
+// Can an alignment go on from one seed to the next, which is so much further in either read?
+static inline bool seeds_follow(int du, int dv) {
+    constexpr int kMaxChainGap = 12000; // max span between consecutive PSV anchors
+    if (du <= 0 || dv <= 0) return false;
+    const int dmax = std::max(du, dv), dd = std::abs(du - dv);
+    return dmax <= kMaxChainGap && (dmax <= 4000 || dd <= 64) && dd <= std::max(32, dmax / 6 + 16);
+}
+
 static inline bool align_diagonal(const carina::RLESeq& RU, const carina::RLESeq& RV,
                                   int d0, int min_ovl_rle, carina_ext::FastAln& out) {
     const int Lu0 = (int)RU.bases.size();
@@ -421,16 +678,25 @@ static inline bool align_diagonal(const carina::RLESeq& RU, const carina::RLESeq
     const int u0 = (d0 > 0) ? d0 : 0;
     const int v0 = u0 - d0;
     const int len = std::min(Lu0 - u0, Lv0 - v0);
+    auto lengths_agree = [&] {
+        bool agree = true;
+        LengthsDisagree lengths;
+        lengths.begin(u0);
+        lengths.over(RU, RV, u0, v0, len, kXdrop, [&](int, int) { agree = false; });
+        lengths.end(kXdrop, [&](int, int) { agree = false; });
+        return agree;
+    };
     if (len >= min_ovl_rle) {
         const char* pa = RU.bases.data() + u0;
         const char* pb = RV.bases.data() + v0;
         if (std::memcmp(pa, pb, (size_t)len) == 0) {
+            if (!lengths_agree()) return false;
             out.u_len = Lu0; out.v_len = Lv0;
             out.u_beg = u0; out.u_end = u0 + len;
             out.v_beg = v0; out.v_end = v0 + len;
             out.cigar.assign(1, ((uint32_t)len << 2));
             out.n_match = len; out.n_sub = 0; out.n_indel = 0;
-            out.int_sub = 0; out.int_indel = 0; out.int_hp2 = 0;
+            out.int_sub = 0; out.int_indel = 0; out.int_gaps = 0;
             out.int_len = std::max(0, len - 80);
             out.ident = 1.0;
             return true;
@@ -446,13 +712,13 @@ static inline bool align_diagonal(const carina::RLESeq& RU, const carina::RLESeq
                 last_mm = k;
             }
         }
-        if (ok_diag) {
+        if (ok_diag && lengths_agree()) {
             out.u_len = Lu0; out.v_len = Lv0;
             out.u_beg = u0; out.u_end = u0 + len;
             out.v_beg = v0; out.v_end = v0 + len;
             out.cigar.assign(1, ((uint32_t)len << 2));
             out.n_match = len - mm; out.n_sub = mm; out.n_indel = 0;
-            out.int_sub = isub; out.int_indel = 0; out.int_hp2 = 0;
+            out.int_sub = isub; out.int_indel = 0; out.int_gaps = 0;
             out.int_len = std::max(0, len - 80);
             out.ident = (double)(len - mm) / (double)len;
             return true;
@@ -471,7 +737,7 @@ static inline bool align_rle_pair_v10(
     carina_ext::FastAln& out,
     AlnScratchV10& sc
 ) {
-    if (raw_anc.size() < 2) return false;
+    if (raw_anc.empty()) return false;
 
     // O(L) exact-diagonal fast path (bypasses chaining DP and X-drop for >80% of HiFi pairs
     // where all anchors lie on a single diagonal and differ by 0 or sparse isolated SNPs).
@@ -485,12 +751,10 @@ static inline bool align_rle_pair_v10(
     std::sort(raw_anc.begin(), raw_anc.end());
     raw_anc.erase(std::unique(raw_anc.begin(), raw_anc.end()), raw_anc.end());
     const int m = (int)raw_anc.size();
-    if (m < 2) return false;
 
     // Sparse collinear anchor chaining (allows longer exact-diagonal spans across
     // pure-satellite intervals between consecutive PSV anchors).
     constexpr int kLookback = 32;     // anchor chaining DP lookback window
-    constexpr int kMaxChainGap = 12000; // max span between consecutive PSV anchors
     sc.dp.assign((size_t)m, K_seed);
     sc.prev.assign((size_t)m, -1);
     int best_i = 0;
@@ -501,12 +765,8 @@ static inline bool align_rle_pair_v10(
         for (int j = i - 1; j >= look; --j) {
             const int du = ui - raw_anc[(size_t)j].first;
             const int dv = vi - raw_anc[(size_t)j].second;
-            if (du <= 0 || dv <= 0) continue;
-            const int dmax = std::max(du, dv);
-            if (dmax > kMaxChainGap) continue;
-            const int dd = std::abs(du - dv);
-            if (dmax > 4000 && dd > 64) continue;
-            if (dd > std::max(32, dmax / 6 + 16)) continue;
+            if (!seeds_follow(du, dv)) continue;
+            const int dmax = std::max(du, dv), dd = std::abs(du - dv);
             const int gain = std::min(K_seed, std::min(du, dv)) - dd / 4;
             const int cand = sc.dp[(size_t)j] + std::max(1, gain);
             if (cand > sc.dp[(size_t)i]) { sc.dp[(size_t)i] = cand; sc.prev[(size_t)i] = j; }
@@ -518,13 +778,9 @@ static inline bool align_rle_pair_v10(
     sc.chain.clear();
     for (int cur = best_i; cur >= 0; cur = sc.prev[(size_t)cur]) sc.chain.push_back(raw_anc[(size_t)cur]);
     std::reverse(sc.chain.begin(), sc.chain.end());
-    if (sc.chain.size() < 2) return false;
 
     const int Lu = (int)RU.bases.size();
     const int Lv = (int)RV.bases.size();
-    const int span_u = sc.chain.back().first - sc.chain.front().first + K_seed;
-    const int span_v = sc.chain.back().second - sc.chain.front().second + K_seed;
-    if (std::min(span_u, span_v) < min_ovl_rle / 2) return false;
 
     out.u_len = Lu;
     out.v_len = Lv;
@@ -605,37 +861,44 @@ static inline bool align_rle_pair_v10(
     const double min_ident = 1.0 - 4.0 * max_err_tol - 0.04;
     if (ident < min_ident) return false;
 
-    // Measure interior exact diffs (excluding 40-RLE terminal tips); O(1) when n_sub == 0 && n_indel == 0.
-    constexpr int kTipMargin = 40; // excluded alignment terminal RLE tokens (matches X-drop margin)
+    settle_ties(RU, RV, out, sc);
+    end_where_lengths_disagree(RU, RV, out, sc);
+    if (out.u_end - out.u_beg < min_ovl_rle) return false;
+
+    // Count what differs, and what of it is not within the tips.
     const int ib_u = out.u_beg + kTipMargin;
     const int ie_u = out.u_end - kTipMargin;
-    int isub = 0, iind = 0;
+    int isub = 0, iind = 0, gaps = 0;
     const int ilen = std::max(0, ie_u - ib_u);
-    if (ilen > 0 && (n_sub > 0 || n_indel > 0)) {
-        int cu = out.u_beg, cv = out.v_beg;
-        for (uint32_t cop : out.cigar) {
-            const uint32_t op = cop & 3u;
-            const int len = (int)(cop >> 2);
-            if (op == 0) {
-                if (n_sub > 0) {
-                    const int s0 = std::max(0, ib_u - cu);
-                    const int s1 = std::min(len, ie_u - cu);
-                    if (s1 > s0 && std::memcmp(RU.bases.data() + cu + s0, RV.bases.data() + cv + s0, (size_t)(s1 - s0)) != 0) {
-                        for (int k = s0; k < s1; ++k) {
-                            if (RU.bases[(size_t)(cu + k)] != RV.bases[(size_t)(cv + k)]) ++isub;
-                        }
-                    }
-                }
-                cu += len;
-                cv += len;
-            } else if (op == 1) {
-                if (cu >= ib_u && cu < ie_u) iind += len;
-                cv += len;
-            } else {
-                const int ov = std::max(0, std::min(cu + len, ie_u) - std::max(cu, ib_u));
-                iind += ov;
-                cu += len;
-            }
+    n_match = n_sub = n_indel = 0;
+    int cu = out.u_beg, cv = out.v_beg;
+    auto differ = [&](int from, int to) { // of a stretch without gaps
+        const char* const x = RU.bases.data() + cu;
+        const char* const y = RV.bases.data() + cv;
+        int n = 0;
+        for (int k = from; k < to; ++k) n += x[k] != y[k];
+        return n;
+    };
+    for (uint32_t cop : out.cigar) {
+        const uint32_t op = cop & 3u;
+        const int len = (int)(cop >> 2);
+        if (op == 0) {
+            const int subs = differ(0, len);
+            n_sub += subs;
+            n_match += len - subs;
+            if (subs > 0) isub += differ(std::max(0, ib_u - cu), std::min(len, ie_u - cu));
+            cu += len;
+            cv += len;
+        } else if (op == 1) {
+            n_indel += len;
+            if (cu >= ib_u && cu < ie_u) { iind += len; ++gaps; }
+            cv += len;
+        } else {
+            n_indel += len;
+            const int ov = std::max(0, std::min(cu + len, ie_u) - std::max(cu, ib_u));
+            iind += ov;
+            gaps += ov > 0;
+            cu += len;
         }
     }
 
@@ -644,9 +907,9 @@ static inline bool align_rle_pair_v10(
     out.n_indel = n_indel;
     out.int_sub = isub;
     out.int_indel = iind;
-    out.int_hp2 = 0;
+    out.int_gaps = gaps;
     out.int_len = ilen;
-    out.ident = ident;
+    out.ident = (double)n_match / (double)(n_match + n_sub + n_indel);
     return true;
 }
 
@@ -664,64 +927,21 @@ static inline bool align_axes(const carina::RLESeq& a, const carina::RLESeq& b,
 }
 
 // =============================================================================
-// 3. Strand-Concordant Beta-Binomial Informative-Site Test (NO maf >= 0.16 cliff!)
-//    Tests allele count (kp, kn) in (np, nn) against per-allele sequencing error
-//    p0 = max(1e-6, eps_hpc / 3) with profile MLE f = (kp + kn) / (np + nn).
-//    A 1x PSV inside a 15-copy segdup (15/225 = 6.7%) passes cleanly!
-// =============================================================================
-static inline std::pair<double, double> strand_bb_psv_test(
-    int kp, int np,
-    int kn, int nn,
-    double p0, double phi_bb
-) noexcept {
-    const int n = np + nn;
-    const int k = kp + kn;
-    constexpr double kEpsFloor = 1e-6; // numerical probability guard floor
-    constexpr double kOneMinusEps = 1.0 - 1e-9; // numerical probability ceiling below 1
-    if (n < 4 || k < 2) return {-10.0, -10.0};
-    const double p_null = std::max(kEpsFloor, std::min(p0, 0.5));
-    const double f = (double)k / (double)n;
-    if (f <= p_null) return {-10.0, -10.0};
-    const double p_alt = std::min(f, kOneMinusEps);
-
-    const double ll0 = carina::log_bb_pmf(kp, np, p_null, phi_bb)
-                     + carina::log_bb_pmf(kn, nn, p_null, phi_bb);
-    const double ll1 = carina::log_bb_pmf(kp, np, p_alt, phi_bb)
-                     + carina::log_bb_pmf(kn, nn, p_alt, phi_bb);
-    const double llr_h0 = ll1 - ll0;
-    double llr_sb = llr_h0;
-    if (np >= 3 && nn >= 3) {
-        const double fp = std::max(p_null, std::min((double)kp / (double)np, kOneMinusEps));
-        const double fn = std::max(p_null, std::min((double)kn / (double)nn, kOneMinusEps));
-        const double ll_sbp = carina::log_bb_pmf(kp, np, fp, phi_bb)
-                            + carina::log_bb_pmf(kn, nn, p_null, phi_bb);
-        const double ll_sbn = carina::log_bb_pmf(kp, np, p_null, phi_bb)
-                            + carina::log_bb_pmf(kn, nn, fn, phi_bb);
-        llr_sb = ll1 - std::max(ll_sbp, ll_sbn);
-    }
-    return {llr_h0, llr_sb};
-}
-
-// =============================================================================
-// 4. Informative-Site Screening (LCHIL SNPs, Multi-Allelic)
-//    Records per-neighbor agree/dis counts plus the sole disagreeing SNP site
-//    and alternate allele (when dis == 1) for exact Hamming-1 flipped-site rescue.
+// 3. Informative-Site Screening (LCHIL SNPs, Multi-Allelic): variants by the law of repeated errors (site_law.hpp),
+//    from how many reads show an allele and from how they split at the other places of the read
+//    Records for every neighbour at how many of these places it can be compared with the read, and at how many it differs.
 // =============================================================================
 struct InfoSiteScratch {
     std::vector<int32_t> raw_off_u;
-    std::vector<int32_t> cov_dp, cov_dn;
-    std::vector<uint16_t> cov_p, cov_n;
-    std::vector<uint16_t> nc_del_p, nc_del_n, nc_ins;
+    std::vector<int32_t> cov_d;
+    std::vector<uint16_t> cov;            // reads over every run
+    std::vector<uint16_t> nc_del, nc_ins; // that lack it; that have others before it
     std::vector<carina::LchilDiff> diffs;
     std::vector<carina::LchilNonConserving> ncs;
     std::vector<uint64_t> nc_nb_keys;
-    std::vector<uint32_t> seen_gen;
-    std::vector<uint8_t> nb_alt;
-    uint32_t cur_gen = 0;
 
-    std::vector<int32_t> nb_agree, nb_dis;
-    std::vector<int32_t> first_dis_site; // >=0: SNP site index; -1: none; -2: >=2 sites
-    std::vector<uint8_t> first_dis_alt;
+    std::vector<int32_t> nb_agree, nb_dis;  // at so many places that tell copies apart a neighbour has the base of the read, or another one;
+    std::vector<int32_t> nb_told, nb_apart; // at so many it can be compared with the read, lengths included; at so many it has another length
 
     struct SnpSite {
         int32_t raw_pos = 0;
@@ -729,11 +949,53 @@ struct InfoSiteScratch {
         uint8_t ref_b = 0;
         uint8_t valid_mask = 0; // bitmask of validated alleles (0..3)
         double llr = 0.0;
-        size_t g_beg = 0;
-        size_t g_end = 0;
+        size_t place = 0;    // see `places`
+        bool unsure = false; // the read's own base there was taken over from others
     };
     std::vector<SnpSite> snps;
 
+    // Places at which two reads or more show another base than most.
+    struct Place { int32_t raw_pos = 0; size_t g_beg = 0, g_end = 0; }; // and the differences there, in diffs
+    std::vector<Place> sites;
+    std::vector<int32_t> places;       // the runs of this read in which they lie
+    static constexpr uint8_t kNoBase = 255u;
+    // What every read has at each of them, the read itself last (kNoBase where it has none): the base as it was read, the class of
+    // its quality, and the base as it is now; and whether this was taken over from other reads before copies were told apart there.
+    std::vector<uint8_t> base, quality, now, taken, shows;
+    std::vector<AlnPiece> pieces; // of an alignment
+    std::vector<int32_t> tok_of;
+    // Which allele of a place does read r have? None (kNoBase) if its base is an error, or if it had another allele before that was
+    // taken from it: then this place does not tell.
+    uint8_t allele(const SnpSite& s, size_t r) const {
+        const size_t i = s.place * (now.size() / places.size()) + r;
+        auto valid = [&](uint8_t b) { return b < 4u && (s.valid_mask >> b & 1u) != 0u; };
+        return valid(now[i]) && !(taken[i] && valid(base[i])) ? now[i] : kNoBase;
+    }
+
+    // An allele that is not the most frequent one of its place, shown by two reads or more; or, where reads differ in length, that some
+    // are longer or shorter than the others by so much.
+    static constexpr uint8_t kLength = 4u;
+    struct Minor {
+        int32_t raw_pos = 0, u_tok = 0;
+        uint8_t major = 0, allele = 0;
+        size_t place = 0;
+        AlleleCounts counts;
+    };
+    std::vector<size_t> apart;      // steps in the lengths that tell copies apart
+    std::vector<double> nb_against; // what these say against a neighbour: how unlikely it is (nats) that a read errs so
+    std::vector<Minor> minors;
+    std::vector<uint64_t> sets;        // of every minor: the reads that show it, and those over its place
+    std::vector<double> rate;          // of every read: ln of its error rate against the mean of all reads
+    std::vector<double> mean, bad;     // of every minor: the mean rate of the reads over the place (ln); how much more than these the reads err that show it
+    std::vector<double> rare;          // of every minor: the most evidence that it could be (SiteLaw::rarity)
+    std::vector<const SiteLaw*> laws;
+    std::vector<uint32_t> telling;     // those that could be more than the least that counts
+    std::vector<uint32_t> often;       // of these, the ones that many of the reads show; of every read, the others that it shows
+    std::vector<std::vector<uint32_t>> seldom;
+    std::vector<uint16_t> together;    // of every minor: how many of some reads show it
+    std::vector<uint32_t> related;
+    std::vector<uint64_t> read_key;   // of every read, from its alignment: for draws
+    std::vector<std::pair<double, uint32_t>> draws;
 
     int32_t max_alleles = 1;
 };
@@ -774,45 +1036,75 @@ static inline bool is_in_short_str(const std::string& bases, int pos) noexcept {
     return false;
 }
 
+// The kind of a place of a read at which other reads show `other` (0-3; 4: no base, or more of them) for its `at`-th base in the run t.
+static inline uint8_t kind_of_place(const carina::RLESeq& s, int t, int at, int other) {
+    const int L = (int)s.runs.size(), run = (int)s.runs[(size_t)t], before = t > 0 ? (int)s.runs[(size_t)t - 1] : 0, behind = t + 1 < L ? (int)s.runs[(size_t)t + 1] : 0;
+    if (run > 1 && at == 0 && t > 0 && carina::base2code(s.bases[(size_t)t - 1]) == other) return SiteCounts::kind(std::max(run, before), true);
+    if (run > 1 && at == run - 1 && t + 1 < L && carina::base2code(s.bases[(size_t)t + 1]) == other) return SiteCounts::kind(std::max(run, behind), true);
+    return SiteCounts::kind(std::max({run, before, behind}), false);
+}
+
+// What the screening is for: to correct a read, or to learn the law from it (what its places look like; what company they have; how often
+// errors have company by chance).
+enum class Sites { kUse, kLearnCounts, kLearnCompany, kLearnChance };
+
+// The quality classes that another read has at some places (runs, ascending) of a read it is aligned with.
+template <typename Visit>
+static inline void visit_quality(const std::vector<int32_t>& places, const std::vector<AlnPiece>& pieces, const carina::RLESeq& v, const Visit& visit) {
+    if (pieces.empty()) return;
+    size_t p = (size_t)(std::lower_bound(places.begin(), places.end(), pieces.front().u) - places.begin());
+    for (const auto& x : pieces) {
+        if (x.kind == AlnPiece::kAdded) continue;
+        for (const int32_t end = x.u + (x.kind == AlnPiece::kSplit ? 1 : x.n); p < places.size() && places[p] < end; ++p) {
+            const int32_t k = places[p] - x.u, at = x.v + (x.kind == AlnPiece::kAligned ? k : 0);
+            if (x.kind != AlnPiece::kLost && (x.kind != AlnPiece::kJoined || x.replaced || k % 2 == 0)) visit(p, at, v.quality[(size_t)at]);
+        }
+        if (p == places.size()) return;
+    }
+}
+
 static inline int screen_informative_sites_v10(
     const carina::RLESeq& RU,
-    bool u_pneg,
     const std::vector<carina_ext::FastAln>& alns,
     const std::vector<carina::RLESeq>& nb_rles,
     bool only_dov_cont,
-    double eps_hpc,
-    double phi_bb,
-    double tau_offset,
+    const SiteLaw& law,
+    int apart,                      // places less than this apart (a seed) may be parts of one and the same error
     int min_cov,
     InfoSiteScratch& sc,
-    int n_alns = -1
+    int n_alns = -1,
+    Sites purpose = Sites::kUse,
+    SiteCounts* seen = nullptr,
+    SiteCounts* seen_gaps = nullptr,  // the same for places where a base is missing or one more is there
+    uint32_t self = 0,                // the read
+    const FirstReading* first = nullptr, // what was read where a correction changed the reads
+    LengthPlaces* differ = nullptr, // where the reads differ in length
+    const LengthLaws* lengths = nullptr,
+    LengthLaws::Counts* seen_lengths = nullptr,
+    const std::vector<uint8_t>* repeated = nullptr // of every run, for the laws: does the genome have copies of it elsewhere?
 ) {
     const int Lu = (int)RU.bases.size();
     const int Nnb = (n_alns >= 0) ? n_alns : (int)alns.size();
     carina::compute_rle_raw_offsets(RU, sc.raw_off_u);
-    sc.cov_dp.assign((size_t)Lu + 1, 0);
-    sc.cov_dn.assign((size_t)Lu + 1, 0);
-    sc.nc_del_p.assign((size_t)Lu, 0);
-    sc.nc_del_n.assign((size_t)Lu, 0);
+    sc.cov_d.assign((size_t)Lu + 1, 0);
+    sc.nc_del.assign((size_t)Lu, 0);
     sc.nc_ins.assign((size_t)Lu, 0);
     sc.diffs.clear();
     sc.ncs.clear();
-    sc.nb_agree.assign((size_t)Nnb, 0);
-    sc.nb_dis.assign((size_t)Nnb, 0);
-    sc.first_dis_site.assign((size_t)Nnb, -1);
-    sc.first_dis_alt.assign((size_t)Nnb, 4u);
+    for (auto* n : {&sc.nb_agree, &sc.nb_dis, &sc.nb_told, &sc.nb_apart}) n->assign((size_t)Nnb, 0);
+    sc.nb_against.assign((size_t)Nnb, 0.0);
     sc.snps.clear();
     sc.max_alleles = 1;
+    sc.apart.clear();
 
-    constexpr int kTipMargin = 40; // excluded alignment terminal RLE tokens (matches X-drop margin)
     for (int ni = 0; ni < Nnb; ++ni) {
         const auto& a = alns[(size_t)ni];
         if (only_dov_cont && a.type != 1 && a.type != 2) continue;
         const int ub = std::max(0, std::min(a.u_beg, Lu));
         const int ue = std::max(ub, std::min(a.u_end, Lu));
-        if (ue <= ub) continue;
-        if (a.v_phys_neg) { sc.cov_dn[(size_t)ub]++; sc.cov_dn[(size_t)ue]--; }
-        else              { sc.cov_dp[(size_t)ub]++; sc.cov_dp[(size_t)ue]--; }
+        if (ue - ub <= 2 * kTipMargin) continue;
+        sc.cov_d[(size_t)(ub + kTipMargin)]++;
+        sc.cov_d[(size_t)(ue - kTipMargin)]--;
         // Skip LCHIL scan when both bases AND run lengths match identically over the overlap.
         const int aln_l = ue - ub;
         const auto& VR = nb_rles[(size_t)ni];
@@ -823,175 +1115,478 @@ static inline int screen_informative_sites_v10(
         }
         const int ib_u = a.u_beg + kTipMargin;
         const int ie_u = a.u_end - kTipMargin;
+        const auto first_diff = (ptrdiff_t)sc.diffs.size(), first_nc = (ptrdiff_t)sc.ncs.size();
         carina::extract_lchil_from_cigar(
             RU, sc.raw_off_u, VR, a.u_beg, a.v_beg, a.cigar,
-            ni, a.v_phys_neg, ib_u, ie_u, &sc.diffs, &sc.ncs);
-
+            ni, 0u, ib_u, ie_u, &sc.diffs, &sc.ncs);
+        auto at_tip = [&](const auto& x) { return x.u_tok < ib_u || x.u_tok >= ie_u; }; // where the read is not counted
+        sc.diffs.erase(std::remove_if(sc.diffs.begin() + first_diff, sc.diffs.end(), at_tip), sc.diffs.end());
+        sc.ncs.erase(std::remove_if(sc.ncs.begin() + first_nc, sc.ncs.end(), at_tip), sc.ncs.end());
     }
 
-    if (sc.diffs.empty()) return 0;
+    if (sc.diffs.empty() && purpose != Sites::kLearnCounts && (!differ || differ->places.empty())) return 0;
 
-    sc.cov_p.resize((size_t)Lu);
-    sc.cov_n.resize((size_t)Lu);
-    int32_t ap = 0, an = 0;
-    for (int t = 0; t < Lu; ++t) {
-        ap += sc.cov_dp[(size_t)t];
-        an += sc.cov_dn[(size_t)t];
-        sc.cov_p[(size_t)t] = (uint16_t)std::max(0, std::min(ap, 65000));
-        sc.cov_n[(size_t)t] = (uint16_t)std::max(0, std::min(an, 65000));
-    }
+    sc.cov.resize((size_t)Lu);
+    for (int32_t t = 0, over = 0; t < Lu; ++t) sc.cov[(size_t)t] = (uint16_t)std::clamp(over += sc.cov_d[(size_t)t], 0, 65000);
 
     sc.nc_nb_keys.clear();
     sc.nc_nb_keys.reserve(sc.ncs.size());
     for (const auto& nc : sc.ncs) {
         if (nc.u_tok < 0 || nc.u_tok >= Lu) continue;
         if (nc.is_del) {
-            if (nc.is_neg) { if (sc.nc_del_n[(size_t)nc.u_tok] < 65000) sc.nc_del_n[(size_t)nc.u_tok]++; }
-            else           { if (sc.nc_del_p[(size_t)nc.u_tok] < 65000) sc.nc_del_p[(size_t)nc.u_tok]++; }
+            if (sc.nc_del[(size_t)nc.u_tok] < 65000) sc.nc_del[(size_t)nc.u_tok]++;
         } else {
             if (sc.nc_ins[(size_t)nc.u_tok] < 65000) sc.nc_ins[(size_t)nc.u_tok]++;
+            continue;
         }
-        sc.nc_nb_keys.push_back(((uint64_t)(uint32_t)nc.u_tok << 32) | (uint32_t)nc.nb_id);
+        sc.nc_nb_keys.push_back(((uint64_t)(uint32_t)nc.u_tok << 32) | (uint32_t)nc.nb_id); // reads without a base there
     }
     std::sort(sc.nc_nb_keys.begin(), sc.nc_nb_keys.end());
     sc.nc_nb_keys.erase(std::unique(sc.nc_nb_keys.begin(), sc.nc_nb_keys.end()), sc.nc_nb_keys.end());
 
-    const double p0_snp = std::max(1e-6, eps_hpc / 3.0);
+    // Where a short tandem repeat is misread, or where 15 % of the reads or more lack a base or have one more, reads are aligned in
+    // several ways, and what looks like another base is none.
+    auto misaligned = [&](int t) {
+        if (is_in_short_str(RU.bases, t)) return true;
+        for (int x = std::max(0, t - 2); x <= std::min(Lu - 1, t + 2); ++x) {
+            const int reads = (int)sc.cov[(size_t)x] + 1, gaps = (int)sc.nc_del[(size_t)x] + (int)sc.nc_ins[(size_t)x];
+            if (reads >= min_cov && gaps * 20 >= reads * 3) return true;
+        }
+        return false;
+    };
+    if (purpose == Sites::kLearnCounts && seen && seen_gaps) { // places at which all reads agree, for each of the three other bases; the others follow below
+        for (int t = 0, t2 = 0; t < Lu; t = t2) {
+            while (t2 < Lu && sc.cov[(size_t)t2] == sc.cov[(size_t)t] && (*repeated)[(size_t)t2] == (*repeated)[(size_t)t]) ++t2;
+            const int reads = (int)sc.cov[(size_t)t] + 1;
+            if (reads < min_cov) continue;
+            seen->repeated = seen_gaps->repeated = (*repeated)[(size_t)t] != 0u;
+            seen->see(0, reads, 3ULL * (uint64_t)(t2 - t));
+            for (int k = t; k < t2; ++k) { // three other bases for every one, two of them the neighbours'
+                const uint8_t anywhere = kind_of_place(RU, k, 0, 4);
+                if (!is_in_short_str(RU.bases, k)) seen_gaps->see_chances(anywhere, 1);
+                if (misaligned(k)) continue;
+                const int run = (int)RU.runs[(size_t)k];
+                uint64_t moved = 0;
+                if (run > 1 && k > 0) { ++moved; seen->see_chances(kind_of_place(RU, k, 0, carina::base2code(RU.bases[(size_t)k - 1])), 1); }
+                if (run > 1 && k + 1 < Lu) { ++moved; seen->see_chances(kind_of_place(RU, k, run - 1, carina::base2code(RU.bases[(size_t)k + 1])), 1); }
+                seen->see_chances(anywhere, 3 * (uint64_t)run - moved);
+            }
+        }
+    }
 
-    // 1. Validate LCHIL SNP sites (multi-allelic, zero MAF cutoff!).
+    // 1. The places at which reads differ (all that two reads share, however rare), as the reads are now.
     std::sort(sc.diffs.begin(), sc.diffs.end(), [](const carina::LchilDiff& a, const carina::LchilDiff& b) {
         if (a.raw_pos != b.raw_pos) return a.raw_pos < b.raw_pos;
         if (a.nb_id != b.nb_id) return a.nb_id < b.nb_id;
         return a.alt_b < b.alt_b;
     });
-
     const size_t Nd = sc.diffs.size();
-    for (size_t i = 0; i < Nd; ) {
-        size_t j = i + 1;
-        const int32_t rp = sc.diffs[i].raw_pos;
-        while (j < Nd && sc.diffs[j].raw_pos == rp) ++j;
-        const int32_t ut = sc.diffs[i].u_tok;
+    sc.sites.clear();
+    sc.places.clear();
+    for (size_t i = 0, j = 0; i < Nd; i = j) {
+        const int32_t rp = sc.diffs[i].raw_pos, ut = sc.diffs[i].u_tok;
         const uint8_t ref_b = sc.diffs[i].ref_b;
-        if (ut < 0 || ut >= Lu || ref_b >= 4 || is_in_short_str(RU.bases, ut)) { i = j; continue; }
-
-        int alt_p[4] = {0, 0, 0, 0};
-        int alt_n[4] = {0, 0, 0, 0};
-        int tot_ap = 0, tot_an = 0;
+        for (j = i; j < Nd && sc.diffs[j].raw_pos == rp; ++j) {}
+        if (ut < 0 || ut >= Lu || ref_b >= 4 || misaligned(ut)) continue;
+        std::array<int, 4> shown{};
+        int others = 0;
         for (size_t k = i; k < j; ++k) {
-            if (k > i && sc.diffs[k].nb_id == sc.diffs[k - 1].nb_id) continue;
-            const uint8_t ab = sc.diffs[k].alt_b;
-            if (ab >= 4) continue;
-            if (sc.diffs[k].is_neg) { alt_n[ab]++; tot_an++; }
-            else                    { alt_p[ab]++; tot_ap++; }
+            if ((k > i && sc.diffs[k].nb_id == sc.diffs[k - 1].nb_id) || sc.diffs[k].alt_b >= 4) continue;
+            ++shown[sc.diffs[k].alt_b];
+            ++others;
         }
-        const int cp_tot = std::max(0, (int)sc.cov_p[(size_t)ut] - (int)sc.nc_del_p[(size_t)ut]);
-        const int cn_tot = std::max(0, (int)sc.cov_n[(size_t)ut] - (int)sc.nc_del_n[(size_t)ut]);
-        alt_p[ref_b] += std::max(0, cp_tot - tot_ap) + (u_pneg ? 0 : 1);
-        alt_n[ref_b] += std::max(0, cn_tot - tot_an) + (u_pneg ? 1 : 0);
-
-        const int np = alt_p[0] + alt_p[1] + alt_p[2] + alt_p[3];
-        const int nn = alt_n[0] + alt_n[1] + alt_n[2] + alt_n[3];
-        const int tot = np + nn;
-        if (tot < min_cov) { i = j; continue; }
-
-        // Mask +/-2 neighborhood ONLY for genuine non-length-conserving indel pileups (>=15%).
-        bool near_ind = false;
-        for (int tw = std::max(0, ut - 2); tw <= std::min(Lu - 1, ut + 2); ++tw) {
-            const int tw_tot = (int)sc.cov_p[(size_t)tw] + (int)sc.cov_n[(size_t)tw] + 1;
-            const int tw_ind = (int)sc.nc_del_p[(size_t)tw] + (int)sc.nc_del_n[(size_t)tw] + (int)sc.nc_ins[(size_t)tw];
-            if (tw_tot >= min_cov && tw_ind * 20 >= tw_tot * 3) { near_ind = true; break; }
+        shown[ref_b] += std::max(0, (int)sc.cov[(size_t)ut] - (int)sc.nc_del[(size_t)ut] - others) + 1;
+        const int reads = shown[0] + shown[1] + shown[2] + shown[3];
+        const size_t most = (size_t)(std::max_element(shown.begin(), shown.end()) - shown.begin());
+        if (reads < min_cov) continue;
+        bool shared = false;
+        for (size_t a = 0; a < 4; ++a) {
+            if (a == most || shown[a] == 0) continue;
+            shared |= shown[a] >= 2;
+            if (purpose != Sites::kLearnCounts || !seen) continue;
+            seen->repeated = (*repeated)[(size_t)ut] != 0u;
+            seen->see(shown[a], reads);
+            if (shown[a] > 1) continue;
+            if (a == ref_b) seen->qualities.once[RU.quality[(size_t)ut]] += 1.0;
+            else for (size_t k = i; k < j; ++k) if (sc.diffs[k].alt_b == a) seen->qualities.once[nb_rles[(size_t)sc.diffs[k].nb_id].quality[(size_t)sc.diffs[k].v_tok]] += 1.0;
         }
-        if (near_ind) { i = j; continue; }
-
-        constexpr double kMinAltFrac = 0.05; // 1/20 copy-fraction floor (preserves 15-copy segdup PSVs at 6.7%, suppresses 2-4% coincident errors at >=100x)
-        const int min_alt = std::max(3, (int)std::ceil(std::max(3.0 * p0_snp, kMinAltFrac) * (double)tot));
-        const double bic_thr = 0.5 * std::log((double)tot) + tau_offset;
-        uint8_t valid_mask = 0u;
-        int n_valid = 0;
-        double best_minor_llr = -1e9;
-        int major_a = 0;
-        for (int a = 1; a < 4; ++a) {
-            if (alt_p[a] + alt_n[a] > alt_p[major_a] + alt_n[major_a]) major_a = a;
-        }
-        if (alt_p[major_a] + alt_n[major_a] >= min_alt) {
-            valid_mask |= (uint8_t)(1u << major_a);
-            ++n_valid;
-        }
-        for (int a = 0; a < 4; ++a) {
-            if (a == major_a) continue;
-            const int kp = alt_p[a];
-            const int kn = alt_n[a];
-            const int ka = kp + kn;
-            if (ka < min_alt) continue;
-            if (np >= 4 && nn >= 4 && (kp == 0 || kn == 0)) continue;
-            auto [llr_h0, llr_sb] = strand_bb_psv_test(kp, np, kn, nn, p0_snp, phi_bb);
-            if (llr_h0 > bic_thr && llr_sb > 0.0) {
-                valid_mask |= (uint8_t)(1u << a);
-                ++n_valid;
-                if (llr_h0 > best_minor_llr) best_minor_llr = llr_h0;
-            }
-        }
-        if (n_valid >= 2) {
-            if (n_valid > sc.max_alleles) sc.max_alleles = n_valid;
-            if (!sc.snps.empty() && rp - sc.snps.back().raw_pos <= 5) {
-                if (best_minor_llr > sc.snps.back().llr) {
-                    sc.snps.back() = {rp, ut, ref_b, valid_mask, best_minor_llr, i, j};
-                }
-            } else {
-                sc.snps.push_back({rp, ut, ref_b, valid_mask, best_minor_llr, i, j});
-            }
-        }
-        i = j;
+        if (!shared) continue;
+        sc.sites.push_back({rp, i, j});
+        sc.places.push_back(ut);
     }
 
-    if ((int)sc.seen_gen.size() < Nnb) {
-        sc.seen_gen.assign((size_t)Nnb, 0u);
-        sc.nb_alt.assign((size_t)Nnb, 0u);
+    if (purpose == Sites::kLearnCounts && seen) { // and what right bases look like at any place
+        constexpr int32_t kStride = 256; // of the places taken for that
+        sc.places.clear();
+        for (int32_t t = kStride / 2; t < Lu; t += kStride) sc.places.push_back(t);
+        std::vector<QualityCounts> right(sc.places.size());
+        for (size_t p = 0; p < sc.places.size(); ++p) ++right[p][RU.quality[(size_t)sc.places[p]]];
+        for (int ni = 0; ni < Nnb; ++ni) {
+            pieces_of(RU, nb_rles[(size_t)ni], alns[(size_t)ni], sc.pieces);
+            visit_quality(sc.places, sc.pieces, nb_rles[(size_t)ni], [&](size_t p, int v, uint8_t q) { if (nb_rles[(size_t)ni].bases[(size_t)v] == RU.bases[(size_t)sc.places[p]]) ++right[p][q]; });
+        }
+        for (const auto& n : right) seen->qualities.see(kRight, n);
+        return 0;
+    }
+
+    // What every read has there: as it was read, which is what counts as evidence, and as it is now.
+    const size_t R = (size_t)Nnb + 1; // the read itself comes last
+    constexpr uint8_t kNoBase = InfoSiteScratch::kNoBase;
+    sc.base.assign(sc.places.size() * R, kNoBase);
+    sc.quality.assign(sc.places.size() * R, kNoBase);
+    sc.now.assign(sc.places.size() * R, kNoBase);
+    sc.taken.assign(sc.places.size() * R, 0u);
+    auto put = [&](size_t p, size_t r, int v, uint8_t base, uint8_t quality) {
+        const bool turned = r < (size_t)Nnb && alns[r].rc != 0u;
+        sc.now[p * R + r] = base;
+        if (first) if (const ReadAs* const x = first->find(r < (size_t)Nnb ? alns[r].v : self, turned ? alns[r].v_len - 1 - v : v)) {
+            base = x->base > 3u ? kNoBase : turned ? (uint8_t)(3u - x->base) : (uint8_t)x->base;
+            quality = (uint8_t)x->quality;
+            sc.taken[p * R + r] = !x->placed;
+        }
+        sc.base[p * R + r] = base;
+        sc.quality[p * R + r] = quality;
+    };
+    std::vector<int32_t>& tok_of = sc.tok_of; // the run of a neighbour at each place; -1: none
+    std::vector<uint8_t>& shows = sc.shows;
+    for (int ni = 0; ni <= Nnb && !sc.places.empty(); ++ni) {
+        if (ni == Nnb) {
+            for (size_t p = 0; p < sc.places.size(); ++p) put(p, (size_t)ni, sc.places[p], sc.diffs[sc.sites[p].g_beg].ref_b, RU.quality[(size_t)sc.places[p]]);
+            break;
+        }
+        const auto& v = alns[(size_t)ni];
+        const auto& VR = nb_rles[(size_t)ni];
+        if (only_dov_cont && v.type != 1 && v.type != 2) continue;
+        tok_of.assign(sc.places.size(), -1);
+        shows.assign(sc.places.size(), 0u);
+        pieces_of(RU, VR, v, sc.pieces);
+        visit_quality(sc.places, sc.pieces, VR, [&](size_t p, int t, uint8_t) {
+            const int32_t ut = sc.places[p];
+            if (ut < v.u_beg + kTipMargin || ut >= v.u_end - kTipMargin || std::binary_search(sc.nc_nb_keys.begin(), sc.nc_nb_keys.end(), (uint64_t)(uint32_t)ut << 32 | (uint32_t)ni)) return;
+            tok_of[p] = t;
+            shows[p] = sc.diffs[sc.sites[p].g_beg].ref_b;
+        });
+        for (size_t p = 0; p < sc.places.size(); ++p) {
+            const auto d = std::lower_bound(sc.diffs.begin() + (ptrdiff_t)sc.sites[p].g_beg, sc.diffs.begin() + (ptrdiff_t)sc.sites[p].g_end, ni, [](const carina::LchilDiff& a, int id) { return a.nb_id < id; });
+            if (d != sc.diffs.begin() + (ptrdiff_t)sc.sites[p].g_end && d->nb_id == ni) { tok_of[p] = d->alt_b < 4 ? d->v_tok : -1; shows[p] = d->alt_b; }
+            if (tok_of[p] >= 0) put(p, (size_t)ni, tok_of[p], shows[p], VR.quality[(size_t)tok_of[p]]);
+        }
+    }
+
+    // The alleles that are not the most frequent ones, with the reads that show them.
+    const size_t words = (size_t)Nnb / 64 + 1;
+    auto add = [&](size_t set, int read) { sc.sets[set * words + (size_t)read / 64] |= 1ULL << (read % 64); };
+    auto each = [&](size_t set, const auto& visit) { for (size_t w = 0; w < words; ++w) for (uint64_t left = sc.sets[set * words + w]; left; left &= left - 1) visit(w * 64 + (size_t)std::countr_zero(left)); };
+    auto classes_at = [&](size_t p) { // the quality classes of the bases that show each allele of a place
+        std::array<QualityCounts, 4> n{};
+        for (size_t r = 0; r < R; ++r) if (sc.base[p * R + r] != kNoBase) ++n[sc.base[p * R + r]][sc.quality[p * R + r]];
+        return n;
+    };
+    sc.minors.clear();
+    sc.sets.clear();
+    const double reach = std::log(3.0 * (double)Lu); // one of so many alleles fits by chance
+    size_t next_length = 0;
+    auto lengths_before = [&](int32_t ut) { // from the beginning of the read to its end, together with the bases
+        for (; differ && next_length < differ->places.size() && differ->places[next_length].from < ut; ++next_length) {
+            const LengthPlaces::Place& at = differ->places[next_length];
+            if (at.reads < min_cov || at.from >= Lu) continue;
+            const SiteLaw& here = lengths->of[at.repeat];
+            differ->steps(at, [&](int step, int32_t least, int above) {
+                const bool longer = 2 * above <= at.reads; // are the longer ones the few?
+                const AlleleCounts c{(uint16_t)(longer ? above : at.reads - above), (uint16_t)at.reads, 0.0f, LengthPlaces::kind(step)};
+                if (c.shown < 2 || (purpose == Sites::kUse && !(here.rarity(c) > reach) && !(here.evidence(c) > 0.0))) return; // whatever else is known
+                const size_t with = 2 * sc.minors.size(), over = with + 1;
+                sc.sets.resize(with * words);
+                sc.sets.resize((over + 1) * words, 0ULL);
+                auto few = [&](int32_t runs) { return (runs >= least) == longer; };
+                for (int ni = 0; ni <= Nnb; ++ni) if (ni == Nnb || differ->covers((size_t)ni, at)) {
+                    add(over, ni);
+                    if (few(0)) add(with, ni);
+                }
+                for (size_t k = at.beg; k < at.end; ++k) if (few(differ->differ[k].longer) != few(0)) sc.sets[with * words + (size_t)differ->differ[k].id / 64] ^= 1ULL << (differ->differ[k].id % 64);
+                sc.minors.push_back({sc.raw_off_u[(size_t)at.from], at.from, 0u, InfoSiteScratch::kLength, sc.places.size() + next_length, c});
+            });
+        }
+    };
+    for (size_t p = 0; p < sc.places.size(); ++p) {
+        lengths_before(sc.places[p]);
+        const uint8_t* const base = &sc.base[p * R];
+        const auto classes = classes_at(p);
+        std::array<int, 4> shown{};
+        for (size_t a = 0; a < 4; ++a) shown[a] = std::accumulate(classes[a].begin(), classes[a].end(), 0);
+        const int reads = shown[0] + shown[1] + shown[2] + shown[3];
+        if (reads < min_cov) continue;
+        const size_t most = (size_t)(std::max_element(shown.begin(), shown.end()) - shown.begin());
+        const int32_t ut = sc.places[p], rp = sc.sites[p].raw_pos;
+        const uint8_t own = sc.diffs[sc.sites[p].g_beg].ref_b;
+        for (size_t a = 0; a < 4; ++a) {
+            if (a == most || shown[a] < 2) continue; // nobody shares it
+            const size_t with = 2 * sc.minors.size(), over = with + 1;
+            sc.sets.resize(with * words);
+            sc.minors.push_back({rp, ut, (uint8_t)most, (uint8_t)a, p, {(uint16_t)shown[a], (uint16_t)reads, law.quality.doubt(classes[a], classes[most]), kind_of_place(RU, ut, rp - sc.raw_off_u[(size_t)ut], (int)(a == own ? most : a))}});
+            sc.sets.resize((over + 1) * words, 0ULL);
+            for (size_t r = 0; r < R; ++r) {
+                if (base[r] == a) add(with, (int)r);
+                if (base[r] == a || base[r] == most) add(over, (int)r);
+            }
+        }
+    }
+
+    lengths_before(INT32_MAX);
+    sc.sets.resize((2 * sc.minors.size() + 3) * words); // three more: for gaps, and for draws
+
+    // Bad reads err at the same weak places. How bad a read is shows where it differs from all others, or in what was corrected (one
+    // more error, and one more expected, keep it finite).
+    std::vector<double>& rate = sc.rate;
+    rate.assign(R, 0.0);
+    std::vector<double> length(R, 0.0);
+    if (first) {
+        for (size_t r = 0; r < R; ++r) { rate[r] = (double)first->changes(r < (size_t)Nnb ? alns[r].v : self); length[r] = (double)(r < (size_t)Nnb ? alns[r].v_len : Lu); }
+    } else {
+        length[(size_t)Nnb] = (double)Lu;
+        for (int ni = 0; ni < Nnb; ++ni) length[(size_t)ni] = (double)std::max(0, alns[(size_t)ni].u_end - alns[(size_t)ni].u_beg - 2 * kTipMargin);
+        for (size_t i = 0, j = 0; i < Nd; i = j) {
+            std::array<int, 4> shown{}, who{};
+            for (; j < Nd && sc.diffs[j].raw_pos == sc.diffs[i].raw_pos; ++j) if (sc.diffs[j].alt_b < 4u) { ++shown[sc.diffs[j].alt_b]; who[sc.diffs[j].alt_b] = sc.diffs[j].nb_id; }
+            const int ut = sc.diffs[i].u_tok, over = ut < 0 || ut >= Lu ? 0 : (int)sc.cov[(size_t)ut];
+            if (over < 2) continue;
+            for (int b = 0; b < 4; ++b) if (shown[(size_t)b] == 1) rate[(size_t)who[(size_t)b]] += 1.0;
+            if (shown[0] + shown[1] + shown[2] + shown[3] >= over) rate[(size_t)Nnb] += 1.0;
+        }
+    }
+    const double errors = std::accumulate(rate.begin(), rate.end(), 0.0), runs = std::accumulate(length.begin(), length.end(), 0.0);
+    if (purpose == Sites::kLearnCompany && seen) seen->see_reads(errors, runs);
+    double usual = first ? first->changes_per_run() : law.errors_per_run(); // over all reads of the sample
+    if (!(usual > 0.0)) usual = errors / std::max(1.0, runs); // not known yet
+    for (size_t r = 0; r < R; ++r) rate[r] = (rate[r] + 1.0) / (usual * length[r] + 1.0);
+    sc.mean.assign(sc.minors.size(), 0.0);
+    sc.bad.assign(sc.minors.size(), 0.0);
+    for (size_t x = 0; x < sc.minors.size(); ++x) {
+        double sum = 0.0, reads = 0.0;
+        each(2 * x + 1, [&](size_t r) { sum += rate[r]; reads += 1.0; });
+        sc.mean[x] = std::log(sum / std::max(1.0, reads));
+        each(2 * x, [&](size_t r) { sc.bad[x] += std::log(rate[r]) - sc.mean[x]; });
+    }
+    for (double& r : rate) r = std::log(r);
+
+    // 2. Which of them tell copies apart? The other places at which the reads split in a way that fits count together.
+    auto repeat_of = [&](const InfoSiteScratch::Minor& m) { return (size_t)differ->places[m.place - sc.places.size()].repeat; };
+    auto law_of = [&](const InfoSiteScratch::Minor& m) -> const SiteLaw& { return m.allele == InfoSiteScratch::kLength ? lengths->of[repeat_of(m)] : law; };
+    sc.rare.clear();
+    sc.laws.clear();
+    sc.telling.clear(); // of the others only these can tell anything: where reads err often, few of all the places that several of them err at
+    for (const auto& m : sc.minors) {
+        sc.laws.push_back(&law_of(m));
+        sc.rare.push_back(law_of(m).rarity(m.counts));
+        AlleleCounts good = m.counts; // of the other allele, which counts where few of the reads over a second place show it, the qualities are not asked
+        good.doubt = std::min(good.doubt, 0.0f);
+        if (law_of(m).rarity(good) > reach) sc.telling.push_back((uint32_t)sc.rare.size() - 1u);
+    }
+    // Another place can fit since the same reads show the one and the other, or since none does. Where few show either, the latter is
+    // so by chance too often: of n reads k and l are different ones with a chance of about e^(-k l / n). Then two have to be the same.
+    auto few = [&](int shown, int reads) { return 3 * shown <= reads && (double)shown * (double)shown <= reach * (double)reads; };
+    sc.often.clear();
+    sc.seldom.resize(std::max(sc.seldom.size(), R));
+    for (auto& of : sc.seldom) of.clear();
+    sc.together.assign(sc.minors.size(), 0);
+    for (const uint32_t y : sc.telling) {
+        if (few(sc.minors[y].counts.shown, sc.minors[y].counts.reads)) each(2 * y, [&](size_t r) { sc.seldom[r].push_back(y); });
+        else sc.often.push_back(y);
+    }
+    auto may_fit = [&](size_t set, int shown, int reads) -> const std::vector<uint32_t>& { // in their order
+        if (!few(shown, reads)) return sc.telling;
+        sc.related = sc.often;
+        each(set, [&](size_t r) { for (const uint32_t y : sc.seldom[r]) if (++sc.together[y] == 2) sc.related.push_back(y); });
+        each(set, [&](size_t r) { for (const uint32_t y : sc.seldom[r]) sc.together[y] = 0; });
+        const auto more = sc.related.begin() + (std::ptrdiff_t)sc.often.size();
+        std::sort(more, sc.related.end());
+        std::inplace_merge(sc.related.begin(), more, sc.related.end());
+        return sc.related;
+    };
+    // The other places at which the reads split in a way that fits, and the evidence of these: all, or until it is `enough`.
+    struct Company { int others = 0; double nats = 0.0; };
+    auto company_of = [&](size_t with, size_t over, const AlleleCounts& c, int32_t at, const auto& enough) {
+        const AlleleReads mine{&sc.sets[with * words], &sc.sets[over * words], 0.0, 0.0f, 0.0, 0};
+        Company all;
+        double one = 0.0;
+        int32_t from = INT32_MIN / 2;
+        for (const uint32_t y : may_fit(with, c.shown, c.reads)) {
+            const auto& other = sc.minors[y];
+            if (std::abs(other.u_tok - at) < apart) continue;
+            if (other.u_tok - from >= apart) { from = other.u_tok; all.nats += one; all.others += one > 0.0; one = 0.0; }
+            const double fit = sc.laws[y]->fits(mine, {&sc.sets[2 * y * words], &sc.sets[(2 * y + 1) * words], sc.mean[y], other.counts.doubt, sc.rare[y], other.counts.kind}, rate, reach) - reach;
+            if (!(fit > one)) continue;
+            one = fit;
+            if (enough(all.others + 1, all.nats + one)) break;
+        }
+        return Company{all.others + (one > 0.0), all.nats + one};
+    };
+    const size_t of_gaps = 2 * sc.minors.size(), drawn = of_gaps + 2;
+    const auto never = [](int, double) { return false; };
+    // Has an error company by chance? As many of the reads over the place are drawn, those that err more the more often.
+    if (purpose != Sites::kUse) {
+        sc.read_key.assign(R, 0);
+        for (int ni = 0; ni < Nnb; ++ni) { const auto& a = alns[(size_t)ni]; for (const int32_t x : {a.v_len, a.u_beg, a.u_end, a.v_beg, a.v_end}) sc.read_key[(size_t)ni] = carina::splitmix64(sc.read_key[(size_t)ni] ^ (uint64_t)(uint32_t)x); }
+    }
+    auto draw = [&](SiteCounts& law_counts, size_t over, const AlleleCounts& c, int32_t at) {
+        sc.draws.clear();
+        each(over, [&](size_t r) { sc.draws.push_back({-std::log(((double)(carina::splitmix64(sc.read_key[r] ^ carina::splitmix64((uint64_t)(uint32_t)at + 1ULL)) >> 11) + 0.5) * 0x1p-53) / std::exp(rate[r]), (uint32_t)r}); });
+        std::nth_element(sc.draws.begin(), sc.draws.begin() + (std::ptrdiff_t)c.shown - 1, sc.draws.end());
+        std::fill_n(&sc.sets[drawn * words], words, 0ULL);
+        for (size_t k = 0; k < c.shown; ++k) add(drawn, (int)sc.draws[k].second);
+        law_counts.see_chance(c.shown, company_of(drawn, over, c, at, never).others);
+    };
+    auto see = [&](SiteCounts& law_counts, size_t with, size_t over, const AlleleCounts& c, int32_t at) {
+        const Company company = company_of(with, over, c, at, never);
+        law_counts.see_company(c, company.others, company.nats);
+        draw(law_counts, over, c, at);
+        return company;
+    };
+    for (size_t x = 0; x < sc.minors.size(); ) {
+        const auto& site = sc.minors[x];
+        uint8_t valid_mask = (uint8_t)(1u << site.major);
+        double best = -HUGE_VAL;
+        size_t x2 = x;
+        for (; x2 < sc.minors.size() && sc.minors[x2].place == site.place; ++x2) {
+            const auto& m = sc.minors[x2];
+            const bool length = m.allele == InfoSiteScratch::kLength;
+            SiteCounts* const learned = !length ? seen : seen_lengths ? &(*seen_lengths)[repeat_of(m)] : nullptr;
+            if (purpose != Sites::kUse) {
+                if (!learned || !seen) continue; // known already
+                learned->repeated = (*repeated)[(size_t)std::min(m.u_tok, Lu - 1)] != 0u;
+                if (purpose == Sites::kLearnChance) { draw(*learned, 2 * x2 + 1, m.counts, m.u_tok); continue; }
+                const Company company = see(*learned, 2 * x2, 2 * x2 + 1, m.counts, m.u_tok);
+                if (length || company.nats > 0.0) continue;
+                const auto classes = classes_at(m.place); // errors, but for a few variants without company
+                seen->qualities.see(kWrong, classes[m.allele]);
+                seen->qualities.see(kBeside, classes[m.major]);
+                continue;
+            }
+            double evidence = law_of(m).evidence(m.counts, 0, 0.0, sc.bad[x2], sc.mean[x2]);
+            if (!(evidence > 0.0)) company_of(2 * x2, 2 * x2 + 1, m.counts, m.u_tok, [&](int others, double nats) { evidence = law_of(m).evidence(m.counts, others, nats, sc.bad[x2], sc.mean[x2]); return others > 2 && evidence > 0.0; }); // more than that add to it
+            if (!(evidence > 0.0)) continue;
+            if (length) { sc.apart.push_back(x2); continue; }
+            valid_mask |= (uint8_t)(1u << m.allele);
+            best = std::max(best, law.evidence(m.counts, 0, 0.0, sc.bad[x2], sc.mean[x2]));
+        }
+        const int n_valid = std::popcount(valid_mask);
+        if (n_valid >= 2) {
+            sc.max_alleles = std::max(sc.max_alleles, n_valid);
+            InfoSiteScratch::SnpSite snp{site.raw_pos, site.u_tok, kNoBase, valid_mask, best, site.place};
+            snp.ref_b = sc.allele(snp, (size_t)Nnb);
+            snp.unsure = sc.taken[site.place * R + (size_t)Nnb] != 0u;
+            if (sc.snps.empty() || snp.raw_pos - sc.snps.back().raw_pos > 5) sc.snps.push_back(snp);
+            else if (best > sc.snps.back().llr) sc.snps.back() = snp;
+        }
+        x = x2;
+    }
+    if (purpose == Sites::kLearnCompany && seen_gaps) {
+        // The same for bases missing or added: do the reads split there as they do where copies have different bases?
+        std::sort(sc.ncs.begin(), sc.ncs.end(), [](const carina::LchilNonConserving& a, const carina::LchilNonConserving& b) { return std::tie(a.u_tok, a.is_del, a.nb_id) < std::tie(b.u_tok, b.is_del, b.nb_id); });
+        const size_t gap = of_gaps;
+        for (size_t i = 0, j = 0; i < sc.ncs.size(); i = j) {
+            const int ut = sc.ncs[i].u_tok;
+            for (j = i; j < sc.ncs.size() && sc.ncs[j].u_tok == ut && sc.ncs[j].is_del == sc.ncs[i].is_del; ++j) {}
+            if (ut < 0 || ut >= Lu || is_in_short_str(RU.bases, ut)) continue;
+            std::fill_n(&sc.sets[gap * words], 2 * words, 0ULL);
+            for (size_t k = i; k < j; ++k) add(gap, sc.ncs[k].nb_id);
+            for (int ni = 0; ni <= Nnb; ++ni) if (ni == Nnb || (ut >= alns[(size_t)ni].u_beg + kTipMargin && ut < alns[(size_t)ni].u_end - kTipMargin)) add(gap + 1, ni);
+            AlleleCounts c{0u, 0u, 0.0f, kind_of_place(RU, ut, 0, 4)};
+            for (size_t w = 0; w < words; ++w) {
+                sc.sets[gap * words + w] &= sc.sets[(gap + 1) * words + w];
+                c.reads = (uint16_t)(c.reads + std::popcount(sc.sets[(gap + 1) * words + w]));
+                c.shown = (uint16_t)(c.shown + std::popcount(sc.sets[gap * words + w]));
+            }
+            if (2 * c.shown > c.reads) {
+                for (size_t w = 0; w < words; ++w) sc.sets[gap * words + w] ^= sc.sets[(gap + 1) * words + w];
+                c.shown = (uint16_t)(c.reads - c.shown);
+            }
+            if (c.shown < 2 || (int)c.reads < min_cov) continue;
+            seen_gaps->repeated = (*repeated)[(size_t)std::min(ut, Lu - 1)] != 0u;
+            see(*seen_gaps, gap, gap + 1, c, ut);
+        }
+        return 0;
     }
 
     for (size_t si = 0; si < sc.snps.size(); ++si) {
         const auto& ps = sc.snps[si];
-        // Note: if u's own base is NOT in valid_mask (e.g., u had a sequencing error at a
-        // validated site), we still score it when valid_mask has >=2 alleles? Only if u has
-        // a third error allele; if u is singleton of a non-validated allele, skip until rescue
-        // (or allow scoring neighbors against ref_b so flipped-site rescue can catch it!).
-        const bool u_is_valid = ((ps.valid_mask & (1u << ps.ref_b)) != 0u);
-        uint32_t gen = ++sc.cur_gen;
-        if (gen == 0u) {
-            std::fill(sc.seen_gen.begin(), sc.seen_gen.end(), 0u);
-            gen = ++sc.cur_gen;
-        }
-        for (size_t k = ps.g_beg; k < ps.g_end; ++k) {
-            if (k > ps.g_beg && sc.diffs[k].nb_id == sc.diffs[k - 1].nb_id) continue;
-            const int ni = sc.diffs[k].nb_id;
-            sc.seen_gen[(size_t)ni] = gen;
-            sc.nb_alt[(size_t)ni] = sc.diffs[k].alt_b;
-        }
-        const uint64_t tok_hi = (uint64_t)(uint32_t)ps.u_tok << 32;
         for (int ni = 0; ni < Nnb; ++ni) {
-            const auto& a = alns[(size_t)ni];
-            if (only_dov_cont && a.type != 1 && a.type != 2) continue;
-            if (ps.u_tok < a.u_beg || ps.u_tok >= a.u_end) continue;
-            if (sc.seen_gen[(size_t)ni] == gen) {
-                const uint8_t ab = sc.nb_alt[(size_t)ni];
-                if (ab < 4u && (ps.valid_mask & (1u << ab)) != 0u) {
-                    if (sc.nb_dis[(size_t)ni] == 0) {
-                        sc.first_dis_site[(size_t)ni] = (int32_t)si;
-                        sc.first_dis_alt[(size_t)ni] = ab;
-                    } else {
-                        sc.first_dis_site[(size_t)ni] = -2;
-                    }
-                    sc.nb_dis[(size_t)ni]++;
-                }
-            } else if (u_is_valid) {
-                if (!std::binary_search(sc.nc_nb_keys.begin(), sc.nc_nb_keys.end(), tok_hi | (uint32_t)ni)) {
-                    sc.nb_agree[(size_t)ni]++;
-                }
-            }
+            const uint8_t b = sc.allele(ps, (size_t)ni);
+            if (b == kNoBase || (ps.ref_b == kNoBase && ps.unsure)) continue;
+            ++sc.nb_told[(size_t)ni];
+            ++(b == ps.ref_b ? sc.nb_agree : sc.nb_dis)[(size_t)ni];
         }
     }
 
-    return (int)sc.snps.size();
+    // Where reads differ in length: errors may explain that a read is on the other side of a step, the less so the greater the step.
+    size_t n_lengths = 0;
+    for (size_t i = 0, j = 0; i < sc.apart.size(); i = j, ++n_lengths) {
+        for (j = i; j < sc.apart.size() && sc.minors[sc.apart[j]].place == sc.minors[sc.apart[i]].place; ++j) {}
+        for (int ni = 0; ni < Nnb; ++ni) {
+            double against = 0.0;
+            bool told = false;
+            for (size_t k = i; k < j; ++k) {
+                const InfoSiteScratch::Minor& m = sc.minors[sc.apart[k]];
+                auto has = [&](size_t set, size_t r) { return (sc.sets[(2 * sc.apart[k] + set) * words + r / 64] >> (r % 64) & 1ULL) != 0ULL; };
+                if (!has(1, (size_t)ni)) continue;
+                told = true;
+                if (has(0, (size_t)ni) != has(0, (size_t)Nnb)) against = std::max(against, -law_of(m).errs(m.counts.kind));
+            }
+            sc.nb_told[(size_t)ni] += told;
+            sc.nb_apart[(size_t)ni] += against > 0.0;
+            sc.nb_against[(size_t)ni] += against;
+        }
+        sc.max_alleles = std::max(sc.max_alleles, 2);
+    }
+
+    return (int)(sc.snps.size() + n_lengths);
+}
+
+// Which neighbours are from other copies than the read? Those of its own copy differ from it at some share of the places that tell copies
+// apart, since they err or it does, and the others at a greater one. The likeliest division into two shares tells which these are; or
+// all that differ at all, if they do so equally often.
+static inline void mark_other_copies(const InfoSiteScratch& s, int n, std::vector<uint8_t>& other) {
+    static thread_local std::vector<std::array<int64_t, 3>> by_share; // differs at, of so many, neighbour
+    by_share.clear();
+    double differ = 0.0, told = 0.0;
+    for (int ni = 0; ni < n; ++ni) {
+        if (s.nb_told[(size_t)ni] == 0) continue;
+        by_share.push_back({s.nb_dis[(size_t)ni] + s.nb_apart[(size_t)ni], s.nb_told[(size_t)ni], ni});
+        differ += (double)by_share.back()[0];
+        told += (double)by_share.back()[1];
+    }
+    std::sort(by_share.begin(), by_share.end(), [](const auto& a, const auto& b) { return std::make_tuple(a[0] * b[1], a[2]) < std::make_tuple(b[0] * a[1], b[2]); });
+    auto fits = [](double k, double of) { return (k > 0.0 ? k * std::log(k / of) : 0.0) + (k < of ? (of - k) * std::log(1.0 - k / of) : 0.0); };
+    double k = 0.0, of = 0.0, best = -HUGE_VAL;
+    size_t first = 0;
+    for (size_t i = 1; i < by_share.size(); ++i) {
+        k += (double)by_share[i - 1][0];
+        of += (double)by_share[i - 1][1];
+        if (by_share[i - 1][0] * by_share[i][1] == by_share[i][0] * by_share[i - 1][1]) continue;
+        const double fit = fits(k, of) + fits(differ - k, told - of);
+        if (fit > best) { best = fit; first = i; }
+    }
+    other.assign((size_t)n, 0u);
+    for (size_t i = first; i < by_share.size(); ++i) other[(size_t)by_share[i][2]] = by_share[i][0] > 0;
+}
+
+// A read looks up all reads that have its rarest seeds: they tell most, and take least to read. It takes no more than `each` reads per
+// seed on average. Which is the longest list that is read to its end?
+static inline uint32_t longest_list(const std::vector<std::pair<const HpcIndex::KeyEntry*, const HpcMin*>>& seeds, uint64_t each) {
+    static thread_local std::vector<uint32_t> lists;
+    lists.clear();
+    for (const auto& s : seeds) lists.push_back(s.first->len);
+    std::sort(lists.begin(), lists.end());
+    uint64_t left = each * (uint64_t)lists.size();
+    uint32_t whole = 0;
+    for (size_t i = 0, j = 0; i < lists.size(); i = j) { // equal ones together
+        for (j = i; j < lists.size() && lists[j] == lists[i]; ++j) {}
+        const uint64_t all = (uint64_t)lists[i] * (uint64_t)(j - i);
+        if (all > left) break;
+        left -= all;
+        whole = lists[i];
+    }
+    return whole;
 }
 
 // Estimate empirical per-read HPC error rate from a deterministic uniform sample of reads
@@ -1028,7 +1623,7 @@ static inline double estimate_emp_eps_hpc(
             for (const auto& m : mins) {
                 const auto* ke = idx.find_span(m.key, m.hash);
                 if (!ke) continue;
-                for (uint32_t j = 0; j < ke->len; ++j) {
+                for (uint32_t j = 0; j < idx.longest(*ke); ++j) {
                     const uint64_t val = idx.postings[(size_t)(ke->beg + j)];
                     const uint32_t v = HpcIndex::unpack_rid(val);
                     if (v == u) continue;
@@ -1097,21 +1692,21 @@ static inline double estimate_emp_eps_hpc(
 }
 
 // =============================================================================
-// 5. 3-Round Exact SNP/PSV-Preserving Haplotype-Aware Error Correction
-//    - Self-stops when round >= 2 and edit_frac < 1e-5.
+// 5. Exact SNP/PSV-Preserving Haplotype-Aware Error Correction
+//    - A read is looked at again if it has been changed, since it can be aligned better then, and further; and if many of the others that
+//      were asked have been changed, since they may tell more. So reads of long arrays are looked at as often as they need it.
 //    - Inverse-occurrence-weighted candidate ranking with coverage-scaled cap
 //      max(100, ceil(4 * med_occ)).
 //    - Strand-concordant Beta-Binomial informative sites (NO maf >= 0.16 cliff).
-//    - Exact 0-mismatch haplotype filtering + per-site Hamming-1 flipped-site
-//      rescue when a read suffered a raw error at 1 informative site.
+//    - Neighbours are of the same copy if they do not differ from the read where copies are told apart. Those that are evidently
+//      from others are set aside before that is judged.
 //    - PSV-safe base consensus + strand-balanced homopolymer run-length median.
 // =============================================================================
 static inline EcStats run_hap_ec(
     carina_ext::PackedReadStore& store,
-    const carina::RegimeMixture& mix,
+    double eps_hpc, // of the reads, in runs
     const std::string& tmp_dir,
-    int n_threads,
-    int max_rounds = 3
+    int n_threads
 ) {
     (void)n_threads;
     EcStats st;
@@ -1120,34 +1715,12 @@ static inline EcStats run_hap_ec(
     st.total_reads = N;
     if (N < 4) return st;
 
-    double cur_eps = 0.004;
-    if (!mix.regimes.empty()) {
-        double wsum = 0.0, esum = 0.0;
-        for (const auto& rp : mix.regimes) {
-            if (!rp.is_short && rp.count > 0) {
-                esum += rp.eps_rle * (double)rp.count;
-                wsum += (double)rp.count;
-            }
-        }
-        if (wsum > 0.0) cur_eps = std::max(1e-6, std::min(esum / wsum, 0.5));
-    }
+    double cur_eps = std::clamp(eps_hpc, 1e-6, 0.5);
 
-    constexpr double kPhiBaseDisp = 0.002; // baseline Beta-Binomial overdispersion for motif noise
-    constexpr double kPhiErrSlope = 0.35;  // overdispersion growth with empirical HPC error rate
-    constexpr double kTauOffsetEc = 4.5;   // BIC offset for conservative informative-site calling
-    constexpr double kStopEditFrac = 1e-5; // self-stopping edit fraction after round >= 2
-
-    struct InsVote {
-        int32_t pos;
-        uint8_t len;
-        uint8_t b[3];
-        uint16_t r[3];
-        int32_t ni;
-    };
-    auto ins_sig = [](const InsVote& iv) noexcept -> uint32_t {
-        uint32_t s = iv.len;
-        for (uint8_t k = 0; k < iv.len; ++k) s = (s << 2) | (iv.b[k] & 3u);
-        return s;
+    struct InsVote { // runs that another read has before run `pos` of this one
+        int32_t pos = 0, ni = 0, from = 0, len = 0; // the read, its first run there, and how many
+        uint16_t first = 0;                         // within the run before: how many bases of it come first
+        uint8_t quality = carina_ext::kBestQuality; // the lowest of its bases
     };
     auto vec_med2 = [](std::vector<uint16_t>& v) noexcept -> int {
         std::sort(v.begin(), v.end());
@@ -1155,16 +1728,18 @@ static inline EcStats run_hap_ec(
         return (int)v[(n - 1) / 2] + (int)v[n / 2];
     };
 
-    std::vector<uint8_t> prev_edited(N, 1u);
-    std::vector<uint8_t> prev_hpc_edited(N, 1u);
-    std::vector<uint64_t> prev_hpc_mask(N, ~0ULL);
-    auto pos_to_bit = [](int pos, int len) noexcept -> uint64_t {
-        if (pos <= 0 || len <= 1) return 1ULL;
-        const uint64_t b = ((uint64_t)pos * 64ULL) / (uint64_t)len;
-        return 1ULL << ((b >= 64ULL) ? 63ULL : b);
+    struct Look { // the last one at a read
+        uint32_t voters = 0;  // so many others were asked,
+        uint32_t changed = 0; // and so many of them have been changed since
+        uint32_t now = 0, before = 0; // the read as it is, and as it was before it was changed the last time (hashes)
+        bool due = true;      // is it to be looked at again?
     };
-
-    for (int round = 0; round < max_rounds; ++round) {
+    std::vector<Look> looks(N);
+    FirstReading first;                // what was read where the reads have been changed
+    SiteLaw sites, bases;              // and what it looks like at places where copies may differ, and within one copy
+    LengthLaws lengths;                // and where reads differ in length
+    uint64_t before[2] = {~0ULL, ~0ULL}; // reads that the last two rounds changed
+    for (int round = 0; ; ++round) {
         const auto tr0 = std::chrono::steady_clock::now();
         const HpcSeedParams sp = calibrate_hpc_seed(store.total_rle_bases, cur_eps, 51);
         HpcIndex idx;
@@ -1175,21 +1750,20 @@ static inline EcStats run_hap_ec(
         }
         const double t_idx = std::chrono::duration<double>(std::chrono::steady_clock::now() - tr0).count();
         cur_eps = estimate_emp_eps_hpc(store, idx, n_threads, cur_eps);
-        const double cur_phi = std::min(0.5, kPhiBaseDisp + kPhiErrSlope * cur_eps);
-        // Add a modest Laplace floor to null error rate in site screening so post-EC
-        // residual 3-read artifacts in 200x repeats do not inflate false informative sites.
-        const double eps_screen = cur_eps + 0.0005;
-        const double p0_err = std::max(1e-6, eps_screen / 3.0);
 
-        const int est_1n = std::max(6, (int)(idx.med_occ / 2ULL));
-        const int min_sup = std::max(3, (est_1n + 2) / 5);
+        const double over = (double)idx.med_occ; // reads over a typical place
+        constexpr int kTileSize = 2000;
+        auto tiles = [](int length) { return std::max(1, (length + kTileSize - 1) / kTileSize); };
         const int max_cands = std::max(100, (int)std::ceil(4.0 * (double)idx.med_occ));
         const int max_nbs = std::max(36, std::min(56, (int)idx.med_occ));
+        uint32_t longest = 0;
+        for (const auto& m : store.meta) longest = std::max(longest, m.rle_len);
+        const int most = std::min(max_cands, max_nbs + 3 * tiles((int)longest)); // neighbours of any read
         const int tile_cap = std::max(24, std::min(36, (int)idx.med_occ));
 
         std::cerr << "[CARINA-V10-EC] R" << (round + 1) << " idx " << std::fixed << std::setprecision(2) << t_idx
                   << "s (K=" << sp.K << " W=" << sp.W << " S=" << (idx.sketch_mask + 1ULL)
-                  << " med=" << idx.med_occ << " t0max=" << idx.tier0_max
+                  << " again=" << idx.seen_again << " med=" << idx.med_occ << " t0max=" << idx.tier0_max
                   << " keys=" << idx.total_kept_keys << " post=" << idx.total_kept_postings
                   << " eps=" << std::scientific << std::setprecision(2) << cur_eps << std::fixed << ")\n";
 
@@ -1202,82 +1776,82 @@ static inline EcStats run_hap_ec(
         }
 
         constexpr uint32_t kBatchReads = 32768u; // deterministic bounded-RAM output batch
-        // In Round >= 2 (R3+), skip reads that were neither edited in the prior round nor
-        // share a minimizer near an HPC-base edit (+/-1 bin of 64) of any edited read.
-        // This is a deterministic fast-path approximation (atomic 0->1 stores are order-
-        // independent, though not strictly identical to a full rescan if K/W/eps shift).
-        const bool gate_dirty = (round >= 2);
-        std::vector<uint8_t> dirty_read;
         uint64_t round_skipped = 0;
-        if (gate_dirty) {
-            // Re-run any read edited in the prior round OR sharing a minimizer near an
-            // HPC-base edit (SNP/indel, +/-1 bin) of another read; HP-only run-length edits
-            // are always re-called from raw reads during polishing and do not alter HPC seeds.
-            dirty_read = prev_edited;
-            #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1)
-            for (int s = 0; s < HpcIndex::N_SHARDS; ++s) {
-                const auto& sk = idx.shard_keys[(size_t)s];
-                for (const auto& ke : sk) {
-                    bool hit_ed = false;
-                    for (uint32_t j = 0; j < ke.len; ++j) {
-                        const uint64_t val = idx.postings[(size_t)(ke.beg + j)];
-                        const uint32_t rid = HpcIndex::unpack_rid(val);
-                        if (prev_hpc_edited[rid]) {
-                            const int32_t p = (int32_t)HpcIndex::unpack_pos(val);
-                            const int32_t lr = (int32_t)store.meta[rid].rle_len;
-                            if ((prev_hpc_mask[rid] & pos_to_bit(p, lr)) != 0ULL) {
-                                hit_ed = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (hit_ed) {
-                        for (uint32_t j = 0; j < ke.len; ++j) {
-                            const uint32_t rid = HpcIndex::unpack_rid(idx.postings[(size_t)(ke.beg + j)]);
-                            __atomic_store_n(&dirty_read[rid], 1u, __ATOMIC_RELAXED);
-                        }
-                    }
-                }
-            }
-        }
-        std::vector<uint8_t> next_edited(N, 0u);
-        std::vector<uint8_t> next_hpc_edited(N, 0u);
-        std::vector<uint64_t> next_hpc_mask(N, 0ULL);
+        for (Look& l : looks) if (l.due) l.changed = 0;
 
         uint64_t round_changed = 0;
         uint64_t round_bases = 0;
         uint64_t round_info = 0;
-        uint64_t round_resc = 0;
+        uint64_t round_again = 0; // so many times a read was judged again without the other copies
+        uint64_t round_cut = 0;
+        uint64_t round_back = 0; // reads that would have been changed back
         uint64_t round_reads_edited = 0;
         uint64_t round_hpc_reads_edited = 0;
         // Pack 2-bit output sequences in parallel (4x less RAM, avoids single-threaded encode bottleneck).
         std::vector<std::vector<uint8_t>> batch_packed(std::min<uint32_t>(N, kBatchReads));
         std::vector<uint32_t> batch_raw_len(std::min<uint32_t>(N, kBatchReads), 0u);
         std::vector<uint32_t> batch_rle_len(std::min<uint32_t>(N, kBatchReads), 0u);
+        std::vector<uint8_t> batch_quality(std::min<uint32_t>(N, kBatchReads), 0u); // do quality classes follow the bases?
         std::vector<uint64_t> batch_changed;
-        std::vector<uint64_t> batch_hmask;
+        std::vector<uint8_t> batch_bases; // more than the lengths of runs?
+        std::vector<std::vector<ReadAs>> batch_first(std::min<uint32_t>(N, kBatchReads));
+        FirstReading next_first; // by the runs of the reads corrected in this round
 
-        for (uint32_t b0 = 0; b0 < N; b0 += kBatchReads) {
+        // What errors look like, learned before any read is corrected from as many reads as cover the genome once, and from a million runs at
+        // least, if there are so many (where most of a genome is one repeat a few reads cover it): at places where copies may differ, and for
+        // bases that are wrong in one copy; and in every round for those that are lost and gained. Then, from the same reads, how many of the
+        // places that look like variants have no other one in reach, and how often errors have one.
+        SiteLaw gaps;
+        for (SiteLaw* law : {&sites, &bases, &gaps}) law->widen(most + 1); // so many reads can lie over a place
+        lengths.widen(most + 1);
+        SiteCounts at_sites, at_bases, at_gaps;
+        LengthLaws::Counts at_lengths;
+        BreakLaw breaks; // and which reads are wrong from some place on
+        const uint32_t n_batches = (N + kBatchReads - 1u) / kBatchReads;
+        constexpr uint64_t kLearnRuns = 1ULL << 20;
+        const uint64_t once = std::max<uint64_t>(1ULL, std::min<uint64_t>(idx.med_occ, store.total_rle_bases / kLearnRuns)); // one of so many reads
+        const uint32_t to_learn = round == 0 ? 3u : 2u; // so many times the reads are gone through before they are corrected
+        for (uint32_t pass = 0; pass < (to_learn + 1u) * n_batches; ++pass) {
+            const Sites purpose = pass < n_batches ? Sites::kLearnCounts : pass < 2u * n_batches ? Sites::kLearnCompany : pass < to_learn * n_batches ? Sites::kLearnChance : Sites::kUse;
+            const bool learning = purpose != Sites::kUse;
+            if (pass == n_batches) {
+                if (round == 0) { sites.learn(at_sites); bases.learn(at_bases); lengths.learn(at_lengths); }
+                gaps.learn(at_gaps);
+            }
+            if (pass == 2u * n_batches) {
+                breaks.learn(0.5 * (double)idx.med_occ);
+                if (round == 0) { sites.learn_company(at_sites); bases.without_company(sites); lengths.learn_company(at_lengths); }
+                gaps.learn_company(at_gaps);
+                gaps.without_company(gaps);
+                at_sites = {};
+                at_lengths = {};
+            }
+            if (pass == 3u * n_batches) { sites.learn_chance(at_sites); lengths.learn_chance(at_lengths); }
+            const uint32_t b0 = (pass % n_batches) * kBatchReads;
             const uint32_t b1 = std::min(N, b0 + kBatchReads);
             const uint32_t bsz = b1 - b0;
             batch_changed.assign(bsz, 0ULL);
-            batch_hmask.assign(bsz, 0ULL);
+            batch_bases.assign(bsz, 0u);
 
-            #pragma omp parallel num_threads(n_threads) reduction(+:round_info, round_resc, round_skipped)
+            #pragma omp parallel num_threads(n_threads) reduction(+:round_info, round_again, round_skipped, round_cut, round_back)
             {
                 carina::RLESeq RU;
                 std::string out_seq;
                 std::vector<HpcMin> mins;
                 HitAxes hits;
                 struct Cand {
-                    uint64_t score_w;
+                    int64_t same;  // evidence that both reads are from the same place (SamePlace)
+                    double worth;  // these odds times the length of the stretch that both should cover (ln)
                     int nh;
                     uint32_t v;
                     uint8_t rc;
                     int32_t umin, umax;
                     size_t beg, end;
+                    bool tried = false; // to align it
                 };
                 std::vector<Cand> cands;
+                SamePlace place;
+                std::vector<std::pair<const HpcIndex::KeyEntry*, const HpcMin*>> listed;
                 std::vector<std::pair<int32_t, int32_t>> anc;
                 AlnScratchV10 asc;
                 std::vector<carina_ext::FastAln> nbs;
@@ -1287,48 +1861,78 @@ static inline EcStats run_hap_ec(
                 // Reusable per-read consensus buffers (zero per-read heap churn).
                 std::vector<int> tcnt;
                 std::vector<uint8_t> keep_nb;
-                std::vector<int> span_zero;
-                std::vector<std::array<int, 4>> flip_cnt;
-                struct DiffBase { uint32_t pos; uint16_t run; uint8_t b; uint8_t pneg; uint8_t run_ok; };
+                std::vector<int32_t> over_u; // reads of its own copy over every run of a read
+                struct DiffBase { uint32_t pos; uint16_t run; uint8_t b; uint8_t run_ok; uint8_t quality; };
                 struct DiffRun { uint32_t pos; uint16_t run; };
-                std::vector<uint16_t> same_bp, same_bn, h_del, same_r;
+                std::vector<uint16_t> same_b, same_r, lost_b; // reads with the same base, with the same run, with neither
+                SiteCounts my_sites, my_bases, my_gaps;
+                LengthLaws::Counts my_lengths;
+                LengthPlaces differ;
+                std::vector<uint8_t> is_repeated; // of every run: does the genome have copies of it elsewhere?
+                BreakLaw my_breaks;
+                std::vector<ReadBreak> read_breaks;
+                std::vector<int32_t> further; // where reads that are not aligned seem to stop
                 std::vector<DiffBase> diff_bases;
                 std::vector<DiffRun> diff_runs;
                 std::vector<InsVote> kept_ins;
                 std::vector<uint16_t> rall_v;
-                std::vector<uint32_t> flip_seen_gen;
-                std::vector<uint8_t> flip_nb_alt;
-                uint32_t flip_gen = 0;
 
                 const double pair_err = cur_eps * 3.0 + 0.01;
-                auto emit_packed = [&](uint32_t bi_idx, const std::string& seq_s) {
-                    batch_raw_len[bi_idx] = (uint32_t)seq_s.size();
-                    batch_rle_len[bi_idx] = carina_ext::pack_dna_2bit(seq_s, batch_packed[bi_idx]);
+                std::vector<uint8_t> out_quality; // of every run of out_seq
+                auto emit_packed = [&](uint32_t bi_idx) {
+                    batch_raw_len[bi_idx] = (uint32_t)out_seq.size();
+                    batch_rle_len[bi_idx] = carina_ext::pack_dna_2bit(out_seq, batch_packed[bi_idx]);
+                    batch_quality[bi_idx] = carina_ext::pack_quality(out_quality, batch_packed[bi_idx]);
                 };
+                auto copy = [&](uint32_t bi_idx, uint32_t read) { // as it is
+                    store.decode_seq(read, out_seq);
+                    out_quality.clear();
+                    for (uint32_t t = 0; t < store.meta[read].rle_len; ++t) out_quality.push_back(store.quality(read, false)[t]);
+                    emit_packed(bi_idx);
+                    batch_first[bi_idx].assign(first.begin(read), first.end(read));
+                };
+                std::vector<int32_t> contested; // runs of the read for which others show something else
+                struct AsRead { // what the reads showed there when they were read
+                    std::array<QualityCounts, 4> bases{};
+                    void see(uint8_t base, uint8_t quality) { if (base < 4u) ++bases[base][quality]; }
+                };
+                std::vector<AsRead> as_read;
+                std::vector<AlnPiece> pieces; // of an alignment
+                std::vector<std::pair<size_t, size_t>> versions; // of what reads have before a place, in kept_ins
+                std::vector<int32_t> edit_row;
+                std::vector<ReadAs> changes; // of the read, when it is written
 
                 #pragma omp for schedule(dynamic, 16)
                 for (uint32_t bi = 0; bi < bsz; ++bi) {
                     const uint32_t u = b0 + bi;
+                    if (learning && store.meta[u].h.h1 % once != 0ULL) continue;
                     if (store.meta[u].rle_len < 250u) {
-                        store.decode_seq(u, out_seq); emit_packed(bi, out_seq);
+                        copy(bi, u);
                         continue;
                     }
-                    if (gate_dirty && !dirty_read[u]) {
-                        store.decode_seq(u, out_seq); emit_packed(bi, out_seq);
+                    if (!learning && !looks[u].due) {
+                        copy(bi, u);
                         ++round_skipped;
                         continue;
                     }
                     store.decode_rle(u, RU);
+                    RU.quality = store.quality(u, false);
                     const int Lu = (int)RU.bases.size();
-                    const bool u_pneg = store.is_flipped(u);
                     const uint8_t u_thap = store.meta[u].trio_hap;
 
                     idx.extract_minimizers(RU.bases, mins);
                     hits.clear();
-                    for (const auto& m : mins) {
-                        const auto* ke = idx.find_span(m.key, m.hash);
-                        if (!ke) continue;
-                        for (uint32_t j = 0; j < ke->len; ++j) {
+                    listed.clear();
+                    for (const auto& m : mins) if (const auto* ke = idx.find_span(m.key, m.hash)) listed.push_back({ke, &m});
+                    const uint32_t whole = longest_list(listed, idx.soft_keep);
+                    place.begin(sites, lengths.of[0], idx.seen_again, 0.5 * (double)idx.med_occ, sp.K, sp.K + sp.W);
+                    for (const auto& [ke, m] : listed) place.add((int32_t)m->pos, ke->len, ke->len <= whole);
+                    place.finish(Lu);
+                    if (learning) place.repeated(1.5 * (double)idx.med_occ, Lu, is_repeated); // nearer to two places in the genome than to one
+                    for (size_t s = 0; s < listed.size(); ++s) {
+                        const auto* ke = listed[s].first;
+                        const HpcMin& m = *listed[s].second;
+                        for (uint32_t j = 0; j < (ke->len <= whole ? ke->len : idx.longest(*ke)); ++j) {
                             const uint64_t val = idx.postings[(size_t)(ke->beg + j)];
                             const uint32_t v = HpcIndex::unpack_rid(val);
                             if (v == u) continue;
@@ -1337,11 +1941,11 @@ static inline EcStats run_hap_ec(
                             const uint8_t rc = (m.ori != HpcIndex::unpack_ori(val)) ? 1u : 0u;
                             int32_t vp = (int32_t)HpcIndex::unpack_pos(val);
                             if (rc) vp = (int32_t)store.meta[v].rle_len - vp - sp.K;
-                            hits.push_back(WeightedHit::make(v, rc, (int32_t)m.pos, vp, ke->raw_occ));
+                            hits.push_back(WeightedHit::weighted(v, rc, (int32_t)m.pos, vp, place.weight(s)));
                         }
                     }
                     if (hits.empty()) {
-                        store.decode_seq(u, out_seq); emit_packed(bi, out_seq);
+                        copy(bi, u);
                         continue;
                     }
                     hits.sort();
@@ -1353,40 +1957,38 @@ static inline EcStats run_hap_ec(
                     for (size_t i = 0; i < hits.size(); ) {
                         const uint32_t hv = hits[i].v();
                         const uint8_t hrc = hits[i].rc();
-                        Cand best_c{0ULL, 0, hv, hrc, 0, 0, 0, 0};
+                        Cand best_c{INT64_MIN, 0.0, 0, hv, hrc, 0, 0, 0, 0};
                         while (i < hits.size() && hits[i].v() == hv && hits[i].rc() == hrc) {
                             const auto selection = hits.gather(i, max_dg);
                             const size_t j = selection.end;
-                            const uint64_t sw = selection.sum;
                             const int32_t umin = selection.lo, umax = selection.hi;
                             const int nh = (int)selection.count;
-                            if (nh >= 3 && (sw > best_c.score_w || (sw == best_c.score_w && nh > best_c.nh))) {
-                                best_c = {sw, nh, hv, hrc, umin, umax, i, j};
-                            }
+                            const auto [from, to] = hits.over(i, j, Lu, (int32_t)store.meta[hv].rle_len);
+                            // What the laws are learned from owes nothing to them: there the number of seeds in common counts. Near its
+                            // ends a read may have other seeds.
+                            const int64_t same = learning ? nh : (int64_t)selection.sum + place.none(from > 0 ? from + sp.W : 0, to < Lu ? to - sp.W : Lu);
+                            if ((nh >= 3 || same > 0) && std::tie(same, nh) > std::tie(best_c.same, best_c.nh)) best_c = {same, (learning ? (double)nh : place.nats(same)) + std::log((double)std::max(1, to - from)), nh, hv, hrc, umin, umax, i, j};
                             i = j;
                         }
-                        if (best_c.nh >= 3) cands.push_back(best_c);
+                        if (best_c.nh > 0) cands.push_back(best_c);
                     }
                     if (cands.empty()) {
-                        store.decode_seq(u, out_seq); emit_packed(bi, out_seq);
+                        copy(bi, u);
                         continue;
                     }
-                    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
-                        if (a.score_w != b.score_w) return a.score_w > b.score_w;
-                        if (a.nh != b.nh) return a.nh > b.nh;
-                        if (a.v != b.v) return a.v < b.v;
-                        return a.rc < b.rc;
-                    });
+                    // Reads that are from elsewhere, so surely that among so many not one from this place is lost, have no say. The
+                    // others in the order of what they can be expected to add.
+                    const auto elsewhere = std::stable_partition(cands.begin(), cands.end(), [&, least = -std::log((double)cands.size())](const Cand& c) { return place.nats(c.same) > least; });
+                    std::sort(cands.begin(), elsewhere, [](const Cand& a, const Cand& b) { return std::tie(b.worth, b.nh, a.v, a.rc) < std::tie(a.worth, a.nh, b.v, b.rc); });
 
-                    constexpr int kTileSize = 2000;
-                    const int n_tiles = std::max(1, (Lu + kTileSize - 1) / kTileSize);
+                    constexpr int kShortest = 350; // runs of an alignment
+                    const int n_tiles = tiles(Lu);
                     tcnt.assign((size_t)n_tiles, 0);
                     int n_used = 0;
-                    const int hard_nb_cap = max_nbs + std::min(32, n_tiles * 3);
+                    const int hard_nb_cap = max_nbs + 3 * n_tiles;
                     int attempted = 0;
-                    for (const auto& c : cands) {
-                        const int32_t est_span = c.umax - c.umin + sp.K;
-                        if (est_span < 350 && c.umin > 1200 && Lu - c.umax > 1200) continue;
+                    for (auto at = cands.begin(); at != elsewhere; ++at) {
+                        Cand& c = *at;
                         const int t0i = std::max(0, std::min(c.umin / kTileSize, n_tiles - 1));
                         const int t1i = std::max(0, std::min(c.umax / kTileSize, n_tiles - 1));
                         bool need = false;
@@ -1395,6 +1997,7 @@ static inline EcStats run_hap_ec(
                         }
                         if (!need && n_used >= max_nbs) continue;
                         if (++attempted > max_cands) break;
+                        c.tried = true;
 
                         if ((size_t)n_used == nb_rles.size()) nb_rles.emplace_back();
                         if ((size_t)n_used == nbs.size()) nbs.emplace_back();
@@ -1403,10 +2006,10 @@ static inline EcStats run_hap_ec(
                         if (c.rc) store.decode_rle_rc(c.v, cur_rv);
                         else store.decode_rle(c.v, cur_rv);
 
-                        if (align_axes(RU, cur_rv, hits, c.beg, c.end, anc, sp.K, 350, pair_err, cur_aln, asc)) {
+                        if (align_axes(RU, cur_rv, hits, c.beg, c.end, anc, sp.K, kShortest, pair_err, cur_aln, asc)) {
+                            cur_rv.quality = store.quality(c.v, c.rc != 0u);
                             cur_aln.v = c.v;
                             cur_aln.rc = c.rc;
-                            cur_aln.v_phys_neg = (uint8_t)((c.rc != 0u) ^ store.is_flipped(c.v));
                             const int at0 = std::max(0, std::min(cur_aln.u_beg / kTileSize, n_tiles - 1));
                             const int at1 = std::max(0, std::min((cur_aln.u_end - 1) / kTileSize, n_tiles - 1));
                             for (int t = at0; t <= at1; ++t) tcnt[(size_t)t]++;
@@ -1414,129 +2017,104 @@ static inline EcStats run_hap_ec(
                         }
                     }
                     if (n_used < 2) {
-                        store.decode_seq(u, out_seq); emit_packed(bi, out_seq);
+                        copy(bi, u);
                         continue;
                     }
 
-                    const int Nnb = n_used;
-                    const int n_info = screen_informative_sites_v10(
-                        RU, u_pneg, nbs, nb_rles, false, eps_screen, cur_phi, kTauOffsetEc, 6, isc, Nnb);
-                    round_info += (uint64_t)n_info;
-
-                    // Exact 0-mismatch haplotype filtering + per-site Hamming-1 flipped-site rescue.
-                    keep_nb.assign((size_t)Nnb, 1u);
-                    if (n_info > 0) {
-                        for (int ni = 0; ni < Nnb; ++ni) {
-                            if (isc.nb_dis[(size_t)ni] > 0) keep_nb[(size_t)ni] = 0u;
-                        }
-                        const size_t n_snps = isc.snps.size();
-                        if (n_snps >= 3) {
-                            span_zero.assign(n_snps, 0);
-                            flip_cnt.assign(n_snps, {0, 0, 0, 0});
-                            for (int ni = 0; ni < Nnb; ++ni) {
-                                if (keep_nb[(size_t)ni]) {
-                                    const int ub = nbs[(size_t)ni].u_beg;
-                                    const int ue = nbs[(size_t)ni].u_end;
-                                    for (size_t si = 0; si < n_snps; ++si) {
-                                        if (isc.snps[si].u_tok >= ub && isc.snps[si].u_tok < ue) span_zero[si]++;
-                                    }
-                                } else if (isc.nb_dis[(size_t)ni] == 1 && isc.nb_agree[(size_t)ni] >= 2) {
-                                    const int32_t si = isc.first_dis_site[(size_t)ni];
-                                    const uint8_t ab = isc.first_dis_alt[(size_t)ni];
-                                    if (si >= 0 && (size_t)si < n_snps && ab < 4u) {
-                                        flip_cnt[(size_t)si][ab]++;
-                                    }
-                                }
-                            }
-                            int best_si = -1;
-                            uint8_t best_ab = 4u;
-                            int best_fc = 0;
-                            for (size_t si = 0; si < n_snps; ++si) {
-                                // Include u itself (+1) in span_zero when checking raw error support.
-                                const int sz_tot = span_zero[si] + 1;
-                                if (sz_tot >= min_sup) continue;
-                                int top1 = 0, top2 = 0;
-                                uint8_t a1 = 4u;
-                                for (uint8_t a = 0; a < 4u; ++a) {
-                                    int c = flip_cnt[si][a];
-                                    if (c > top1) { top2 = top1; top1 = c; a1 = a; }
-                                    else if (c > top2) { top2 = c; }
-                                }
-                                if (top1 >= min_sup && top1 > top2 && top1 >= 2 * sz_tot && top1 > best_fc) {
-                                    best_fc = top1;
-                                    best_si = (int)si;
-                                    best_ab = a1;
-                                }
-                            }
-                            if (best_si >= 0) {
-                                // Re-filter keep_nb with u's virtual allele at best_si flipped to best_ab.
-                                const auto& ps = isc.snps[(size_t)best_si];
-                                if ((int)flip_seen_gen.size() < Nnb) {
-                                    flip_seen_gen.assign((size_t)Nnb, 0u);
-                                    flip_nb_alt.assign((size_t)Nnb, 4u);
-                                }
-                                uint32_t fg = ++flip_gen;
-                                if (fg == 0u) {
-                                    std::fill(flip_seen_gen.begin(), flip_seen_gen.end(), 0u);
-                                    fg = ++flip_gen;
-                                }
-                                for (size_t k = ps.g_beg; k < ps.g_end; ++k) {
-                                    if (k > ps.g_beg && isc.diffs[k].nb_id == isc.diffs[k - 1].nb_id) continue;
-                                    flip_seen_gen[(size_t)isc.diffs[k].nb_id] = fg;
-                                    flip_nb_alt[(size_t)isc.diffs[k].nb_id] = isc.diffs[k].alt_b;
-                                }
-                                for (int ni = 0; ni < Nnb; ++ni) {
-                                    const auto& a = nbs[(size_t)ni];
-                                    if (ps.u_tok < a.u_beg || ps.u_tok >= a.u_end) continue;
-                                    int nd = isc.nb_dis[(size_t)ni];
-                                    if (flip_seen_gen[(size_t)ni] == fg) {
-                                        const uint8_t ab = flip_nb_alt[(size_t)ni];
-                                        if (ab == best_ab) nd -= 1;
-                                    } else if ((ps.valid_mask & (1u << ps.ref_b)) != 0u) {
-                                        nd += 1;
-                                    }
-                                    keep_nb[(size_t)ni] = (nd <= 0) ? 1u : 0u;
-                                }
-                                ++round_resc;
-                            }
-                        }
+                    int Nnb = n_used;
+                    std::pair<int32_t, int32_t> part{0, Lu}; // of the read that is kept
+                    const bool looking = purpose == Sites::kLearnCompany || purpose == Sites::kLearnChance; // for company only
+                    if (!looking) {
+                        auto unaligned = [&](const auto& each) { for (const auto& c : cands) if (!c.tried && c.umax - c.umin + sp.K >= kShortest) each(c, (int32_t)store.meta[c.v].rle_len); };
+                        further.clear();
+                        unaligned([&](const Cand& c, int32_t length) {
+                            const auto [from, to] = hits.over(c.beg, c.end, Lu, length);
+                            if (c.umin - from > kShortest) further.push_back(c.umin);
+                            if (to - c.umax - sp.K > kShortest) further.push_back(c.umax + sp.K);
+                        });
+                        find_breaks(nbs, (size_t)Nnb, Lu, sp.K, sp.W, kShortest, further, read_breaks);
+                        if (!read_breaks.empty()) unaligned([&](const Cand& c, int32_t length) {
+                            hits.expand(c.beg, c.end, anc);
+                            auto seeds = [&](const auto& visit) { for (const auto& [at_u, at_v] : anc) visit(at_u, at_v); };
+                            for (auto& b : read_breaks) count_unaligned(b, seeds, length, sp.K, kShortest, seeds_follow);
+                        });
+                        std::erase_if(read_breaks, [](const ReadBreak& b) { return b.ending + b.beginning == 0; });
+                        if (learning) my_breaks.see(Lu, kShortest, read_breaks);
+                        else part = confirmed_part(nbs, (size_t)Nnb, Lu, read_breaks, breaks);
                     }
+                    // The reads of its own copy are those that do not differ from it at any place that tells copies apart; as to lengths,
+                    // unless errors explain it: among so many reads one would err so.
+                    int n_info = 0;
+                    auto same_copy = [&](int ni) { return isc.nb_dis[(size_t)ni] == 0 && isc.nb_against[(size_t)ni] <= std::log((double)(Nnb + 1)); };
+                    // Are there enough of them wherever copies are told apart, and are they most of those that may be from its own copy?
+                    auto enough = [&] {
+                        over_u.assign(2 * ((size_t)Lu + 1), 0);
+                        int32_t* const same = over_u.data();
+                        int32_t* const maybe = same + Lu + 1;
+                        for (int ni = 0; ni < Nnb; ++ni) for (const auto& [over, is] : {std::pair(same, same_copy(ni)), std::pair(maybe, !keep_nb[(size_t)ni])}) {
+                            over[std::clamp(nbs[(size_t)ni].u_beg, 0, Lu)] += is;
+                            over[std::clamp(nbs[(size_t)ni].u_end, 0, Lu)] -= is;
+                        }
+                        for (int32_t* over : {same, maybe}) std::partial_sum(over, over + Lu + 1, over);
+                        auto known = [&](int32_t t) { return same[t] + 1 >= kMinReads && 2 * same[t] >= maybe[t]; };
+                        return std::all_of(isc.snps.begin(), isc.snps.end(), [&](const auto& s) { return known(s.u_tok); }) && std::all_of(isc.apart.begin(), isc.apart.end(), [&](size_t m) { return known(isc.minors[m].u_tok); });
+                    };
+                    const bool counting = purpose == Sites::kLearnCounts;
+                    for (bool again = round == 0 || !counting; again; ) {
+                        differ.find(RU, nbs, nb_rles, Nnb, kTipMargin, counting ? 1 : 2, [](const auto&) { return false; });
+                        if (counting) differ.count(kMinReads, is_repeated, my_lengths);
+                        n_info = screen_informative_sites_v10(RU, nbs, nb_rles, false, sites, sp.K, kMinReads, isc, Nnb, purpose, round == 0 ? &my_sites : nullptr, &my_gaps, u, round > 0 ? &first : nullptr, &differ, &lengths, round == 0 ? &my_lengths : nullptr, &is_repeated);
+                        again = false;
+                        if (purpose != Sites::kUse || n_info == 0) break;
+                        // The read errs as well, and where there are many copies one of them has what looks like its error. Then all of its own
+                        // copy differ from it. But what other copies show says nothing about its errors: without them it is judged again.
+                        mark_other_copies(isc, Nnb, keep_nb);
+                        if (enough()) break;
+                        int left = 0;
+                        for (int ni = 0; ni < Nnb; ++ni) {
+                            if (keep_nb[(size_t)ni]) continue;
+                            if (left != ni) { std::swap(nbs[(size_t)left], nbs[(size_t)ni]); std::swap(nb_rles[(size_t)left], nb_rles[(size_t)ni]); }
+                            ++left;
+                        }
+                        again = left < Nnb;
+                        Nnb = left;
+                        round_again += again;
+                    }
+                    if (looking) continue;
+                    round_info += (uint64_t)n_info;
+                    keep_nb.assign((size_t)Nnb, 1u);
+                    for (int ni = 0; n_info > 0 && ni < Nnb; ++ni) keep_nb[(size_t)ni] = same_copy(ni);
 
                     // Pass C (fused single-pass sparse consensus):
                     // Accumulates same-base and same-run counts in compact L1-resident flat arrays
                     // using 64-token memcmp fast paths (auto-vectorized increments, zero base2code
                     // calls on matching bases), recording only sparse base/run discrepancies.
-                    const uint16_t u_init_p = u_pneg ? 0u : 1u;
-                    const uint16_t u_init_n = u_pneg ? 1u : 0u;
-                    same_bp.assign((size_t)Lu, u_init_p);
-                    same_bn.assign((size_t)Lu, u_init_n);
-                    h_del.assign((size_t)Lu, 0u);
+                    same_b.assign((size_t)Lu, 1u);
                     same_r.assign((size_t)Lu, 1u);
+                    lost_b.assign((size_t)Lu, 0u);
                     diff_bases.clear();
                     diff_runs.clear();
                     kept_ins.clear();
 
                     const char* ub = RU.bases.data();
                     const uint16_t* ur = RU.runs.data();
-                    uint16_t* sbp_ptr = same_bp.data();
-                    uint16_t* sbn_ptr = same_bn.data();
+                    uint16_t* const sb_tgt = same_b.data();
+                    uint16_t* const del_ptr = lost_b.data();
                     uint16_t* sr_ptr = same_r.data();
-                    uint16_t* del_ptr = h_del.data();
 
                     for (int ni = 0; ni < Nnb; ++ni) {
                         if (!keep_nb[(size_t)ni]) continue;
                         const auto& aln = nbs[(size_t)ni];
                         const auto& VR = nb_rles[(size_t)ni];
                         const int Lv = (int)VR.bases.size();
-                        const uint8_t pneg = aln.v_phys_neg;
-                        uint16_t* sb_tgt = pneg ? sbn_ptr : sbp_ptr;
                         const char* vb = VR.bases.data();
                         const uint16_t* vr = VR.runs.data();
-                        int cu = aln.u_beg, cv = aln.v_beg;
-                        for (uint32_t cop : aln.cigar) {
-                            const uint32_t op = cop & 3u;
-                            const uint32_t len = cop >> 2;
-                            if (op == 0u) {
+                        auto lowest = [&](int from, int n) { uint8_t q = carina_ext::kBestQuality; for (int k = from; k < from + n; ++k) q = std::min(q, VR.quality[(size_t)k]); return q; };
+                        pieces_of(RU, VR, aln, pieces);
+                        for (const auto& x : pieces) {
+                            const int cu = x.u, cv = x.v;
+                            const auto len = (uint32_t)x.n;
+                            if (x.kind == AlnPiece::kAligned) {
                                 const int k0 = std::max(0, std::max(-cu, -cv));
                                 const int k1 = std::min((int)len, std::min(Lu - cu, Lv - cv));
                                 const int rk0 = std::min(k1, std::max(k0, 2 - cv));
@@ -1548,7 +2126,7 @@ static inline EcStats run_hap_ec(
                                     if (vb[vi] == ub[ui]) {
                                         if (sb_tgt[ui] < 65000u) sb_tgt[ui]++;
                                     } else {
-                                        diff_bases.push_back({(uint32_t)ui, 0u, carina::base2code(vb[vi]), pneg, 0u});
+                                        diff_bases.push_back({(uint32_t)ui, 0u, carina::base2code(vb[vi]), 0u, VR.quality[(size_t)vi]});
                                     }
                                 }
                                 // Interior chunked 64-token memcmp fast path (both bases and runs identical)
@@ -1577,7 +2155,7 @@ static inline EcStats run_hap_ec(
                                                 if (rv == ur[uq]) sr_ptr[uq]++;
                                                 else diff_runs.push_back({(uint32_t)uq, rv});
                                             } else {
-                                                diff_bases.push_back({(uint32_t)uq, vr[vq], carina::base2code(vb[vq]), pneg, 1u});
+                                                diff_bases.push_back({(uint32_t)uq, vr[vq], carina::base2code(vb[vq]), 1u, VR.quality[(size_t)vq]});
                                             }
                                         }
                                     }
@@ -1592,7 +2170,7 @@ static inline EcStats run_hap_ec(
                                         if (rv == ur[ui]) sr_ptr[ui]++;
                                         else diff_runs.push_back({(uint32_t)ui, rv});
                                     } else {
-                                        diff_bases.push_back({(uint32_t)ui, vr[vi], carina::base2code(vb[vi]), pneg, 1u});
+                                        diff_bases.push_back({(uint32_t)ui, vr[vi], carina::base2code(vb[vi]), 1u, VR.quality[(size_t)vi]});
                                     }
                                 }
                                 // Trailing edge [rk1, k1)
@@ -1601,31 +2179,41 @@ static inline EcStats run_hap_ec(
                                     if (vb[vi] == ub[ui]) {
                                         if (sb_tgt[ui] < 65000u) sb_tgt[ui]++;
                                     } else {
-                                        diff_bases.push_back({(uint32_t)ui, 0u, carina::base2code(vb[vi]), pneg, 0u});
+                                        diff_bases.push_back({(uint32_t)ui, 0u, carina::base2code(vb[vi]), 0u, VR.quality[(size_t)vi]});
                                     }
                                 }
-                                cu += (int)len;
-                                cv += (int)len;
-                            } else if (op == 1u) {
-                                if (cu > 0 && cu < Lu && len >= 1u && len <= 3u && cv >= 0 && cv + (int)len <= Lv) {
-                                    InsVote iv{};
-                                    iv.pos = cu;
-                                    iv.len = (uint8_t)len;
-                                    iv.ni = ni;
-                                    for (uint32_t k = 0; k < len; ++k) {
-                                        iv.b[k] = carina::base2code(vb[cv + (int)k]);
-                                        iv.r[k] = vr[cv + (int)k];
+                            } else if (x.kind == AlnPiece::kJoined) {
+                                const bool whole = cv >= 2 && cv < Lv - 2;
+                                const auto [longest, length] = joined_length(RU, VR, x);
+                                for (int k = 0; k < (int)len; ++k) {
+                                    const auto ui = (size_t)(cu + k);
+                                    if (ub[ui] == vb[cv]) {
+                                        sb_tgt[ui]++;
+                                        const auto rv = (uint16_t)(k == longest ? length : (int)ur[ui]);
+                                        if (whole && rv == ur[ui]) sr_ptr[ui]++;
+                                        else if (whole) diff_runs.push_back({(uint32_t)ui, rv});
+                                    } else if (x.replaced) {
+                                        diff_bases.push_back({(uint32_t)ui, ur[ui], carina::base2code(vb[cv]), (uint8_t)whole, VR.quality[(size_t)cv]});
+                                    } else {
+                                        del_ptr[ui]++;
                                     }
-                                    kept_ins.push_back(iv);
                                 }
-                                cv += (int)len;
+                            } else if (x.kind == AlnPiece::kSplit) {
+                                sb_tgt[cu]++;
+                                if (cv >= 2 && cv + (int)len <= Lv - 2) {
+                                    const auto rv = (uint16_t)std::min(split_length(VR, x), 65000);
+                                    if (rv == ur[cu]) sr_ptr[cu]++;
+                                    else diff_runs.push_back({(uint32_t)cu, rv});
+                                }
+                                if (cu + 1 < Lu) kept_ins.push_back({cu + 1, ni, cv + 1, x.n - 1, vr[cv], lowest(cv + 1, x.n - 1)});
+                            } else if (x.kind == AlnPiece::kAdded) {
+                                if (cu > 0 && cu < Lu && cv >= 0 && cv + x.n <= Lv) kept_ins.push_back({cu, ni, cv, x.n, 0u, lowest(cv, x.n)});
                             } else {
                                 const int k0 = std::max(0, -cu);
                                 const int k1 = std::min((int)len, Lu - cu);
                                 for (int k = k0; k < k1; ++k) {
                                     if (del_ptr[cu + k] < 65000u) del_ptr[cu + k]++;
                                 }
-                                cu += (int)len;
                             }
                         }
                     }
@@ -1633,7 +2221,6 @@ static inline EcStats run_hap_ec(
                     std::sort(diff_bases.begin(), diff_bases.end(), [](const DiffBase& a, const DiffBase& b) {
                         if (a.pos != b.pos) return a.pos < b.pos;
                         if (a.b != b.b) return a.b < b.b;
-                        if (a.pneg != b.pneg) return a.pneg < b.pneg;
                         if (a.run_ok != b.run_ok) return a.run_ok < b.run_ok;
                         return a.run < b.run;
                     });
@@ -1641,12 +2228,103 @@ static inline EcStats run_hap_ec(
                         if (a.pos != b.pos) return a.pos < b.pos;
                         return a.run < b.run;
                     });
+                    auto inserted = [&](const InsVote& x) { return std::string_view(nb_rles[(size_t)x.ni].bases).substr((size_t)x.from, (size_t)x.len); };
+                    auto lengths = [&](const InsVote& x) { return nb_rles[(size_t)x.ni].runs.data() + x.from; };
+                    auto same_inserted = [&](const InsVote& a, const InsVote& b) { return a.pos == b.pos && (a.first > 0u) == (b.first > 0u) && inserted(a) == inserted(b); };
                     std::sort(kept_ins.begin(), kept_ins.end(), [&](const InsVote& a, const InsVote& b) {
                         if (a.pos != b.pos) return a.pos < b.pos;
-                        const uint32_t sa = ins_sig(a), sb = ins_sig(b);
-                        if (sa != sb) return sa < sb;
-                        return a.r[0] < b.r[0];
+                        if ((a.first > 0u) != (b.first > 0u)) return a.first == 0u;
+                        if (const int by = inserted(a).compare(inserted(b)); by != 0) return by < 0;
+                        return std::tie(lengths(a)[0], a.first, a.ni) < std::tie(lengths(b)[0], b.first, b.ni);
                     });
+
+                    contested.clear();
+                    for (size_t d = 0, d2 = 0; d < diff_bases.size(); d = d2) {
+                        const uint32_t t = diff_bases[d].pos;
+                        for (d2 = d; d2 < diff_bases.size() && diff_bases[d2].pos == t; ++d2) {}
+                        if (d2 - d > 1 || sb_tgt[t] <= 1) contested.push_back((int32_t)t);
+                    }
+                    for (int t = 0; t < Lu; ++t) if (del_ptr[t] > 1 || (del_ptr[t] > 0 && sb_tgt[t] <= 1)) contested.push_back(t);
+                    std::sort(contested.begin(), contested.end());
+                    contested.erase(std::unique(contested.begin(), contested.end()), contested.end());
+                    as_read.assign(contested.size(), AsRead{});
+                    for (size_t p = 0; p < contested.size(); ++p) {
+                        const ReadAs* const x = first.find(u, contested[p]);
+                        as_read[p].see(x ? (uint8_t)x->base : carina::base2code(ub[contested[p]]), x ? (uint8_t)x->quality : RU.quality[(size_t)contested[p]]);
+                    }
+                    for (int ni = 0; ni < Nnb && !contested.empty(); ++ni) {
+                        if (!keep_nb[(size_t)ni]) continue;
+                        const auto& VR = nb_rles[(size_t)ni];
+                        const auto& a = nbs[(size_t)ni];
+                        pieces_of(RU, VR, a, pieces);
+                        visit_quality(contested, pieces, VR, [&](size_t p, int v, uint8_t q) {
+                            const ReadAs* const x = first.find(a.v, a.rc ? a.v_len - 1 - v : v);
+                            as_read[p].see(!x ? carina::base2code(VR.bases[(size_t)v]) : a.rc && x->base < 4u ? (uint8_t)(3u - x->base) : (uint8_t)x->base, x ? (uint8_t)x->quality : q);
+                        });
+                    }
+                    // Reads that show an allele of a place: 0-3 the bases, 4 none (lost); and the quality classes of these bases.
+                    std::array<AlleleCounts, 5> alleles;
+                    std::array<QualityCounts, 4> classes;
+                    uint8_t kind = 0; // of the place
+                    auto others = [&](size_t x) { QualityCounts n{}; for (size_t y = 0; y < 4; ++y) if (y != x) for (size_t q = 0; q < 4; ++q) n[q] = (uint16_t)(n[q] + classes[y][q]); return n; };
+                    auto count_place = [&](int t, size_t d_beg, size_t d_end, const AsRead* seen_first = nullptr) {
+                        std::array<uint16_t, 5> shown{};
+                        shown[4] = del_ptr[t];
+                        if (seen_first) {
+                            classes = seen_first->bases;
+                            for (size_t x = 0; x < 4; ++x) shown[x] = (uint16_t)std::accumulate(classes[x].begin(), classes[x].end(), 0);
+                        } else {
+                            shown[carina::base2code(ub[t])] = sb_tgt[t];
+                            for (size_t k = d_beg; k < d_end; ++k) ++shown[diff_bases[k].b];
+                        }
+                        const auto reads = (uint16_t)std::accumulate(shown.begin(), shown.end(), 0);
+                        kind = kind_of_place(RU, t, 0, 4);
+                        for (size_t x = 0; x < 5; ++x) alleles[x] = {shown[x], reads, 0.0f, kind};
+                        return reads;
+                    };
+                    // Of what reads have before a place, or within the run before it, the version that differs least from all of
+                    // them; the reads that have it, with errors or without; and those that have nothing there.
+                    AlleleCounts with, without;
+                    size_t best_s = 0, best_e = 0;
+                    auto count_gap = [&](size_t i_beg, size_t i_end, uint16_t reads) {
+                        versions.clear();
+                        for (size_t k = i_beg, k2 = k; k < i_end; k = k2) {
+                            while (k2 < i_end && same_inserted(kept_ins[k], kept_ins[k2])) ++k2;
+                            versions.push_back({k, k2});
+                        }
+                        auto version = [&](size_t a) { return inserted(kept_ins[versions[a].first]); };
+                        const size_t best = central_version(versions.size(), version, [&](size_t a) { return versions[a].second - versions[a].first; }, [&](std::string_view a, std::string_view b) { return edits(a, b, edit_row); });
+                        size_t near = 0;
+                        QualityCounts gained{};
+                        for (size_t b = 0; b < versions.size(); ++b) {
+                            if (b != best && edits(version(best), version(b), edit_row) >= (int32_t)version(b).size()) continue; // no nearer to it than to nothing
+                            near += versions[b].second - versions[b].first;
+                            for (size_t k = versions[b].first; k < versions[b].second; ++k) ++gained[kept_ins[k].quality];
+                        }
+                        best_s = versions.empty() ? i_beg : versions[best].first;
+                        best_e = versions.empty() ? i_beg : versions[best].second;
+                        with = {(uint16_t)std::min<size_t>(near, reads), reads, sites.quality.doubt(gained), kind};
+                        without = {(uint16_t)(reads - std::min<size_t>(reads, i_end - i_beg)), reads, 0.0f, kind};
+                    };
+                    if (learning) {
+                        size_t d = 0, g = 0;
+                        for (int t = 0; t < Lu; ++t) {
+                            size_t d2 = d, g2 = g;
+                            while (d2 < diff_bases.size() && diff_bases[d2].pos == (uint32_t)t) ++d2;
+                            while (g2 < kept_ins.size() && kept_ins[g2].pos == t) ++g2;
+                            const auto reads = count_place(t, d, d2);
+                            int most = 0;
+                            for (int x = 1; x < 5; ++x) if (alleles[x].shown > alleles[most].shown) most = x;
+                            my_bases.repeated = my_gaps.repeated = is_repeated[(size_t)t] != 0u;
+                            for (int x = 0; x < 4; ++x) if (x != most) my_bases.see(alleles[x].shown, reads);
+                            my_gaps.see(most == 4 ? reads - alleles[4].shown : alleles[4].shown, reads);
+                            count_gap(g, g2, reads);
+                            my_gaps.see(std::min(with.shown, without.shown), reads);
+                            d = d2;
+                            g = g2;
+                        }
+                        continue;
+                    }
 
                     auto call_med_run = [&](std::vector<uint16_t>& v, uint16_t fallback) noexcept -> uint16_t {
                         const size_t n = v.size();
@@ -1662,41 +2340,65 @@ static inline EcStats run_hap_ec(
 
                     out_seq.clear();
                     out_seq.reserve((size_t)store.meta[u].len + 64);
+                    // A base that was read keeps its quality. One that is changed is noted with what was there.
+                    out_quality.clear();
+                    changes.clear();
+                    auto write = [&](char base, uint16_t run, uint8_t quality) {
+                        if (out_seq.empty() || out_seq.back() != base) out_quality.push_back(quality);
+                        else out_quality.back() = std::max(out_quality.back(), quality);
+                        out_seq.append(run, base);
+                    };
+                    auto was_read = [&](uint8_t base, uint8_t quality, bool placed) { // in the run just written
+                        const auto at = (uint32_t)out_quality.size() - 1u;
+                        if (!out_quality.empty() && (changes.empty() || changes.back().at != at) && (base > 3u || carina::code2base(base) != out_seq.back())) changes.push_back({at, base, quality, placed});
+                    };
+                    const ReadAs* old = first.begin(u);
+                    const ReadAs* const old_end = first.end(u);
+                    size_t contested_ptr = 0, site_ptr = 0;
                     uint64_t edit_bp = 0;
-                    uint64_t emask = 0ULL;
+                    bool bases_edited = false;
                     size_t db_ptr = 0, dr_ptr = 0, ins_ptr = 0;
-                    for (int t = 0; t < Lu; ++t) {
+                    size_t last_run = 0; // how many bases have been written for the run before
+                    if (part.second - part.first < Lu) { bases_edited = true; edit_bp += (uint64_t)(Lu - part.second + part.first); ++round_cut; }
+                    for (int t = part.first; t < part.second; ++t) {
+                        while (contested_ptr < contested.size() && contested[contested_ptr] < t) ++contested_ptr;
+                        const AsRead* const seen_first = contested_ptr < contested.size() && contested[contested_ptr] == t ? &as_read[contested_ptr] : nullptr;
+                        while (old != old_end && (int32_t)old->at < t) ++old;
+                        const ReadAs* const before = old != old_end && (int32_t)old->at == t ? old : nullptr;
                         while (db_ptr < diff_bases.size() && diff_bases[db_ptr].pos < (uint32_t)t) ++db_ptr;
                         size_t db_end = db_ptr;
                         while (db_end < diff_bases.size() && diff_bases[db_end].pos == (uint32_t)t) ++db_end;
                         const int n_db = (int)(db_end - db_ptr);
-                        const int up_c = (int)sbp_ptr[t];
-                        const int un_c = (int)sbn_ptr[t];
                         const int d_c = (int)del_ptr[t];
-                        const int cov = up_c + un_c + n_db + d_c;
 
                         while (ins_ptr < kept_ins.size() && kept_ins[ins_ptr].pos < t) ++ins_ptr;
-                        if (ins_ptr < kept_ins.size() && kept_ins[ins_ptr].pos == t && cov >= 4) {
+                        if (ins_ptr < kept_ins.size() && kept_ins[ins_ptr].pos == t) {
                             size_t ie = ins_ptr;
                             while (ie < kept_ins.size() && kept_ins[ie].pos == t) ++ie;
-                            size_t best_s = ins_ptr, best_e = ins_ptr, best_cnt = 0;
-                            for (size_t k = ins_ptr; k < ie; ) {
-                                size_t k2 = k + 1;
-                                const uint32_t sk = ins_sig(kept_ins[k]);
-                                while (k2 < ie && ins_sig(kept_ins[k2]) == sk) ++k2;
-                                if (k2 - k > best_cnt) { best_cnt = k2 - k; best_s = k; best_e = k2; }
-                                k = k2;
-                            }
-                            if ((int)best_cnt >= 3 && (int)best_cnt * 20 >= cov * 11) {
-                                const uint8_t ilen = kept_ins[best_s].len;
-                                for (uint8_t j = 0; j < ilen; ++j) {
+                            count_gap(ins_ptr, ie, count_place(t, db_ptr, db_end));
+                            if (!gaps.keeps(without, with)) {
+                                if (kept_ins[best_s].first > 0u) { // within the run before: that much of it comes first
                                     rall_v.clear();
-                                    for (size_t k = best_s; k < best_e; ++k) rall_v.push_back(kept_ins[k].r[j]);
-                                    const uint16_t r_ins = std::max<uint16_t>(1u, (uint16_t)((vec_med2(rall_v) + 1) / 2));
-                                    out_seq.append(r_ins, carina::code2base(kept_ins[best_s].b[j]));
-                                    edit_bp += r_ins;
+                                    for (size_t k = best_s; k < best_e; ++k) rall_v.push_back(kept_ins[k].first);
+                                    const auto kept = (size_t)std::max(1, (vec_med2(rall_v) + 1) / 2);
+                                    if (last_run > kept) {
+                                        edit_bp += last_run - kept;
+                                        out_seq.resize(out_seq.size() - (last_run - kept));
+                                    }
                                 }
-                                emask |= pos_to_bit(t, Lu);
+                                const std::string_view b = inserted(kept_ins[best_s]);
+                                const char left = out_seq.empty() ? 'N' : out_seq.back(), right = ub[t];
+                                for (size_t j = 0; j < b.size(); ++j) {
+                                    rall_v.clear();
+                                    for (size_t k = best_s; k < best_e; ++k) rall_v.push_back(lengths(kept_ins[k])[j]);
+                                    const uint16_t r_ins = std::max<uint16_t>(1u, (uint16_t)((vec_med2(rall_v) + 1) / 2));
+                                    write(b[j], r_ins, carina_ext::kBestQuality);
+                                    edit_bp += r_ins;
+                                    // Another base within a run: the run was read through.
+                                    if (b.size() == 2u && b[1u - j] == (j == 0u ? left : right)) was_read(carina::base2code(b[1u - j]), RU.quality[(size_t)(j == 0u ? t - 1 : t)], false);
+                                    else if (b.size() != 2u || (b[1] != left && b[0] != right)) was_read(4u, 0u, false);
+                                }
+                                bases_edited = true;
                             }
                             ins_ptr = ie;
                         }
@@ -1717,49 +2419,35 @@ static inline EcStats run_hap_ec(
                                     edit_bp += (uint64_t)std::abs((int)call_run - (int)ur[t]);
                                 }
                             }
-                            if (call_run == 1u) out_seq.push_back(ch);
-                            else out_seq.append(call_run, ch);
+                            write(ch, call_run, RU.quality[(size_t)t]);
+                            last_run = call_run;
+                            if (before) was_read((uint8_t)before->base, (uint8_t)before->quality, before->placed);
                             db_ptr = db_end;
                             dr_ptr = dr_end;
                             continue;
                         }
 
-                        // General path: resolve deletion / substitution with PSV-safe guard.
-                        const uint8_t bu = carina::base2code(ub[t]);
+                        // General path: the read takes the base (4: none) that errors explain least, or the one that was read if that
+                        // is a variant.
+                        const uint8_t bu = carina::base2code(ub[t]), own = before ? (uint8_t)before->base : bu, own_quality = before ? (uint8_t)before->quality : RU.quality[(size_t)t];
                         uint8_t cb = bu;
-                        if (cov >= 4) {
-                            int cp[4] = {0, 0, 0, 0}, cn[4] = {0, 0, 0, 0};
-                            cp[bu] = up_c;
-                            cn[bu] = un_c;
-                            for (size_t k = db_ptr; k < db_end; ++k) {
-                                const uint8_t ab = diff_bases[k].b;
-                                if (diff_bases[k].pneg) cn[ab]++; else cp[ab]++;
+                        if (seen_first) {
+                            count_place(t, db_ptr, db_end);
+                            const auto now = alleles;
+                            count_place(t, db_ptr, db_end, seen_first);
+                            for (uint8_t x = 0; x < 4u; ++x) alleles[x].doubt = sites.quality.doubt(classes[x]);
+                            for (uint8_t x = 0; x < 4u; ++x) if (alleles[x].shown > 0 && bases.error(alleles[x]) < bases.error(alleles[cb])) cb = x;
+                            if (cb != own && own < 4u) {
+                                alleles[own].doubt = sites.quality.doubt(classes[own], others(own));
+                                if (bases.evidence(alleles[own]) > 0.0) cb = own;
                             }
-                            const int u_sup = up_c + un_c;
-                            const int np_t = cp[0] + cp[1] + cp[2] + cp[3];
-                            const int nn_t = cn[0] + cn[1] + cn[2] + cn[3];
-                            const bool u_strand_ok = (np_t < 4 || up_c >= 1) && (nn_t < 4 || un_c >= 1);
-                            const int psv_sup_thr = std::max(4, (int)std::ceil(3.0 * (double)cov * p0_err));
-                            const bool u_supported = (u_sup >= 3 && u_sup * 4 >= cov)
-                                                  || (u_sup >= psv_sup_thr && u_strand_ok);
-                            if (!u_supported && d_c >= 4 && d_c * 10 >= cov * 7) {
-                                cb = 4u;
-                            } else {
-                                const int btot = np_t + nn_t;
-                                uint8_t best_a = bu;
-                                int best_c = u_sup;
-                                for (uint8_t a = 0; a < 4u; ++a) {
-                                    const int ca = cp[a] + cn[a];
-                                    if (ca > best_c) { best_c = ca; best_a = a; }
-                                }
-                                if (best_a != bu && !u_supported && best_c >= 3 && best_c * 10 >= 7 * btot) {
-                                    cb = best_a;
-                                }
-                            }
+                            if (d_c > 0 && !gaps.keeps(now[cb].shown > 0 ? now[cb] : alleles[cb], now[4])) cb = 4u;
                         }
                         if (cb == 4u) {
+                            if (own < 4u && t > part.first && t + 1 < Lu && ub[t - 1] == ub[t + 1]) was_read(own, own_quality, false); // within a run
                             edit_bp += ur[t];
-                            emask |= pos_to_bit(t, Lu);
+                            bases_edited = true;
+                            last_run = 0;
                             db_ptr = db_end;
                             dr_ptr = dr_end;
                             continue;
@@ -1768,7 +2456,7 @@ static inline EcStats run_hap_ec(
                         uint16_t call_run = ur[t];
                         if (cb != bu) {
                             edit_bp += ur[t];
-                            emask |= pos_to_bit(t, Lu);
+                            bases_edited = true;
                             rall_v.clear();
                             for (size_t k = db_ptr; k < db_end; ++k) {
                                 if (diff_bases[k].b == cb && diff_bases[k].run_ok) rall_v.push_back(diff_bases[k].run);
@@ -1785,42 +2473,48 @@ static inline EcStats run_hap_ec(
                                 }
                             }
                         }
-                        if (call_run == 1u) out_seq.push_back(ch);
-                        else out_seq.append(call_run, ch);
+                        write(ch, call_run, cb == own ? own_quality : cb == bu ? RU.quality[(size_t)t] : carina_ext::kBestQuality);
+                        last_run = call_run;
+                        while (site_ptr < isc.snps.size() && isc.snps[site_ptr].u_tok < t) ++site_ptr;
+                        if (cb != own) was_read(own, own_quality, (site_ptr < isc.snps.size() && isc.snps[site_ptr].u_tok == t) || (before && before->placed && cb == bu));
                         db_ptr = db_end;
                         dr_ptr = dr_end;
                     }
-                    if (out_seq.empty()) store.decode_seq(u, out_seq);
-                    // Smear HPC-base edit mask by +/-1 bin (~+/-300 RLE tokens) so shared minimizers
-                    // flanking an HPC SNP/indel flag affected neighbors in the next round.
-                    if (emask != 0ULL) {
-                        emask |= (emask << 1) | (emask >> 1);
-                    }
-                    batch_hmask[bi] = emask;
+                    if (out_seq.empty()) { copy(bi, u); continue; }
+                    batch_bases[bi] = bases_edited;
                     batch_changed[bi] = edit_bp;
-                    emit_packed(bi, out_seq);
+                    looks[u].voters = (uint32_t)std::count(keep_nb.begin(), keep_nb.begin() + Nnb, 1u);
+                    if (edit_bp > 0ULL) {
+                        // Reads that say different things can take them over from each other, again and again. One that would only be again
+                        // what it was before it was changed the last time stays as it is.
+                        const auto next = (uint32_t)carina_ext::fast_hash_seq128(out_seq).h1;
+                        if (next == looks[u].before) { ++round_back; batch_bases[bi] = 0u; batch_changed[bi] = 0ULL; copy(bi, u); continue; }
+                        looks[u].before = std::exchange(looks[u].now, next);
+                        for (int ni = 0; ni < Nnb; ++ni) if (keep_nb[(size_t)ni]) std::atomic_ref<uint32_t>(looks[nbs[(size_t)ni].v].changed).fetch_add(1u, std::memory_order_relaxed);
+                    }
+                    batch_first[bi] = changes;
+                    emit_packed(bi);
                 }
+                #pragma omp critical(carina_site_law)
+                if (learning) { at_sites.add(my_sites); at_bases.add(my_bases); at_gaps.add(my_gaps); breaks.add(my_breaks); for (size_t r = 0; r < my_lengths.size(); ++r) at_lengths[r].add(my_lengths[r]); }
             } // end omp parallel
+            if (learning) continue;
 
             for (uint32_t bi = 0; bi < bsz; ++bi) {
                 const uint32_t u = b0 + bi;
                 round_changed += batch_changed[bi];
                 round_bases += batch_raw_len[bi];
-                if (batch_changed[bi] > 0ULL) {
-                    next_edited[u] = 1u;
-                    ++round_reads_edited;
-                }
-                if (batch_hmask[bi] != 0ULL) {
-                    next_hpc_edited[u] = 1u;
-                    next_hpc_mask[u] = batch_hmask[bi];
-                    ++round_hpc_reads_edited;
-                }
+                looks[u].due = batch_changed[bi] > 0ULL; // it can be aligned better now, and further
+                round_reads_edited += looks[u].due;
+                round_hpc_reads_edited += batch_bases[bi];
                 next_store.append_packed(batch_packed[bi].data(), batch_packed[bi].size(),
                                          batch_raw_len[bi], batch_rle_len[bi],
                                          store.meta[u].mean_q, store.meta[u].regime,
-                                         store.is_flipped(u), store.meta[u].h, store.meta[u].trio_hap);
+                                         false, store.meta[u].h, store.meta[u].trio_hap, batch_quality[bi] != 0u);
+                next_first.add(batch_first[bi], store.meta[u].rle_len);
             }
         }
+        first = std::move(next_first);
 
         idx.clear();
         if (!next_store.finalize_and_mmap(false)) {
@@ -1832,22 +2526,35 @@ static inline EcStats run_hap_ec(
         st.rounds_run = round + 1;
         st.bases_changed += round_changed;
         st.informative_sites = round_info;
-        st.flipped_het_rescued += round_resc;
+        st.judged_again += round_again;
+        st.reads_cut += round_cut;
         st.emp_eps_hpc = cur_eps;
+        st.sites = sites;
+        st.lengths = lengths;
 
         const double dt_r = std::chrono::duration<double>(std::chrono::steady_clock::now() - tr0).count();
         const double frac_chg = (double)round_changed / (double)std::max<uint64_t>(1ULL, round_bases);
-        prev_edited.swap(next_edited);
-        prev_hpc_edited.swap(next_hpc_edited);
-        prev_hpc_mask.swap(next_hpc_mask);
-        std::cerr << "[CARINA-V10-EC] R" << (round + 1) << "/" << max_rounds << " done in "
+        // A read is looked at again also when more of those that were asked have been changed than their number varies by chance: fewer say
+        // no more than another sample of reads would.
+        uint64_t due = 0;
+        for (Look& l : looks) {
+            l.due = l.due || (double)l.changed * (double)l.changed > (double)l.voters;
+            due += l.due;
+        }
+        std::cerr << "[CARINA-V10-EC] R" << (round + 1) << " done in "
                   << std::fixed << std::setprecision(2) << dt_r << "s | edit_bp=" << round_changed
                   << " (" << std::setprecision(5) << (frac_chg * 100.0) << "%) | r_edit=" << round_reads_edited
-                  << " (hpc=" << round_hpc_reads_edited << ") skip=" << round_skipped << " | info=" << round_info
-                  << " | flipped_resc=" << round_resc << "\n";
-        if (round_changed == 0ULL || (round + 1 >= 2 && frac_chg < kStopEditFrac)) break;
+                  << " (hpc=" << round_hpc_reads_edited << ") cut=" << round_cut << " (wrong per Mb inside, near ends, turns; copies differ: " << std::fixed << std::setprecision(1) << breaks.per_million()[0] << ", " << breaks.per_million()[1] << ", " << breaks.per_million()[2] << "; " << breaks.per_million()[3] << ") skip=" << round_skipped << " due=" << due << " back=" << round_back << " | info=" << round_info
+                  << " | judged_again=" << round_again << " | variants=" << std::scientific << std::setprecision(1) << sites.variants()
+                  << " (" << sites.variants_alone() << " alone) repeated_errors=" << sites.repeated(0.1) // on a tenth of the reads
+                  << " gaps=" << gaps.variants() << "/" << gaps.repeated(0.1) << lengths.summary() << std::fixed << std::setprecision(3)
+                  << " best_quality=" << sites.quality.summary()[0] << "/" << sites.quality.summary()[1] << "/" << sites.quality.summary()[2] << " look_good=" << sites.quality.summary()[3] << "/" << sites.quality.summary()[4] << "/" << sites.quality.summary()[5] << "\n"; // shares of places
+        // Until at most places none of the reads there is to be looked at again; or two rounds have brought nothing.
+        if ((double)due * over < (double)store.size() || round_reads_edited >= before[1]) break;
+        before[1] = std::exchange(before[0], round_reads_edited);
     }
 
+    st.first = std::move(first);
     st.wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return st;
 }

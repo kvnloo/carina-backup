@@ -209,34 +209,32 @@ def test_bethe_hessian_spectral_rank_cpu_and_cuda_parity() -> None:
         pass
 
 
-def test_single_strand_motif_error_haploid_no_duplication(tmp_path: Path) -> None:
-    """Regression test for physical strand preservation under canonicalization."""
+def test_what_reads_show_counts_not_which_way_round_they_are_stored(tmp_path: Path) -> None:
+    """Half of the reads have other bases at the same 80 places, with good qualities: a second haplotype, even if all of these reads are
+    stored in one direction. The contigs are the same, byte for byte, whichever way round the reads are. (Errors that a sequencer makes
+    at a motif on one strand show low qualities; see test_v10_noisy_long_reads.)"""
     rng = np.random.default_rng(31415)
     genome = _rand_dna(rng, 50000)
-    # Inject 80 sites with 100% forward-strand-only substitution errors
-    err_sites = sorted(rng.choice(np.arange(1000, 49000), size=80, replace=False).tolist())
-    err_map = {pos: [b for b in "ACGT" if b != genome[pos]][0] for pos in err_sites}
-    reads = []
-    rid = 0
-    for is_rev in (False, True):
-        for _ in range(150):
-            pos = int(rng.integers(0, len(genome) - 6000))
-            frag = list(genome[pos : pos + 6000])
-            if not is_rev:
-                for k in range(len(frag)):
-                    if (pos + k) in err_map:
-                        frag[k] = err_map[pos + k]
-                s = "".join(frag)
-            else:
-                s = _revcomp("".join(frag))
-            reads.append((f"ss_{rid}", s, "I" * len(s)))
-            rid += 1
-    fq = tmp_path / "ss_haploid.fq"
-    out_fa = tmp_path / "ss_haploid.fa"
-    _write_fq(fq, reads)
-    res = assemble(fq, out_fa, threads=4)
-    assert res.n_contigs == 1, f"Expected 1 haploid contig, got {res.n_contigs} ({res.total_bp} bp)"
-    assert abs(res.total_bp - len(genome)) <= 2000
+    sites = sorted(rng.choice(np.arange(1000, 49000), size=80, replace=False).tolist())
+    other = list(genome)
+    for pos in sites:
+        other[pos] = [b for b in "ACGT" if b != genome[pos]][0]
+    haplotypes = (genome, "".join(other))
+    one_way, any_way = [], []
+    for i in range(300):
+        pos = int(rng.integers(0, len(genome) - 6000))
+        s = haplotypes[i % 2][pos : pos + 6000]
+        one_way.append((f"r_{i}", s if i % 2 else _revcomp(s), "I" * len(s)))
+        any_way.append((f"r_{i}", s if i % 3 else _revcomp(s), "I" * len(s)))
+    contigs = []
+    for name, reads in (("one_way", one_way), ("any_way", any_way)):
+        fq, out_fa = tmp_path / f"{name}.fq", tmp_path / f"{name}.fa"
+        _write_fq(fq, reads)
+        res = assemble(fq, out_fa, threads=4)
+        assert res.n_contigs == 2, f"Expected both haplotypes, got {res.n_contigs} ({res.total_bp} bp)"
+        assert abs(res.total_bp - 2 * len(genome)) <= 4000
+        contigs.append(out_fa.read_bytes())
+    assert contigs[0] == contigs[1]
 
 
 def test_high_depth_circular_replicon_600x(tmp_path: Path) -> None:
@@ -916,19 +914,13 @@ def test_extmem_invalid_or_single_trio_yak_fails_loudly(tmp_path: Path) -> None:
     assert p2.returncode != 0
 
 
-def test_extmem_reads2_or_short_only_fails_loudly(tmp_path: Path) -> None:
-    """Unsupported --reads2+external-mem or short-read-only+--external-mem fail loudly."""
+def test_extmem_short_only_fails_loudly(tmp_path: Path) -> None:
+    """What only the long-read engine can do is refused for short reads alone."""
     core = CarinaAssembler(threads=2).core_bin
     fq_l = tmp_path / "l.fq"
     fq_s = tmp_path / "s.fq"
     _write_fq(fq_l, [(f"r{i}", "ACGT" * 500, "I" * 2000) for i in range(10)])
     _write_fq(fq_s, [(f"s{i}", "ACGT" * 35, "I" * 140) for i in range(10)])
-    p1 = subprocess.run(
-        [str(core), "--reads", str(fq_l), "--reads2", str(fq_l),
-         "--out", str(tmp_path / "o1.fa"), "--external-mem"],
-        capture_output=True,
-    )
-    assert p1.returncode != 0
     p2 = subprocess.run(
         [str(core), "--reads", str(fq_s), "--out", str(tmp_path / "o2.fa"), "--external-mem"],
         capture_output=True,
@@ -994,8 +986,8 @@ def _cxx_omp_flags() -> list[str]:
     return flags
 
 
-def test_v050_lchil_192_snps_coalescent_llr_and_ising_bp(tmp_path: Path) -> None:
-    """Verify LCHIL recovers all 192/192 trinucleotide SNPs with 0 HP-slip FP, exact coalescent LLR, and zero-leakage Ising BP."""
+def test_every_snp_beside_any_base_is_one_difference_and_ising_messages_do_not_leak(tmp_path: Path) -> None:
+    """All 192 substitutions between any two bases are found at their place; a run that is one base shorter is none; no message crosses an edge without a coupling."""
     import shutil
     cxx = shutil.which("g++") or shutil.which("clang++")
     if not cxx:
@@ -1006,8 +998,7 @@ def test_v050_lchil_192_snps_coalescent_llr_and_ising_bp(tmp_path: Path) -> None
     src.write_text(
         r'''
 #include "carina/common.hpp"
-#include "carina/carina_ext_ec_ovl.hpp"
-#include "carina/carina_ext_graph.hpp"
+#include "carina/v10/hap_ec.hpp"
 #include <cassert>
 #include <cmath>
 #include <string>
@@ -1027,9 +1018,8 @@ int main() {
             std::string s2 = std::string("GCTAG") + fl + bases[x] + bases[yp] + bases[z] + fr + "TCGAT";
             RLESeq r1 = rle_encode(s1), r2 = rle_encode(s2);
             std::vector<uint32_t> cig; int nm = 0, ns = 0, ni = 0;
-            std::vector<int> dp; std::vector<uint8_t> bt;
-            assert(carina_ext::ext_banded_nw(r1.bases.data(), (int)r1.bases.size(),
-                                             r2.bases.data(), (int)r2.bases.size(), 8, cig, nm, ns, ni, dp, bt));
+            v10::AlnScratchV10 work;
+            assert(v10::banded_nw_v10(r1.bases.data(), (int)r1.bases.size(), r2.bases.data(), (int)r2.bases.size(), 8, cig, nm, ns, ni, work));
             std::vector<int32_t> off1; compute_rle_raw_offsets(r1, off1);
             std::vector<LchilDiff> diffs;
             extract_lchil_from_cigar(r1, off1, r2, 0, 0, cig, 0, 0, 0, (int)r1.bases.size(), &diffs, nullptr);
@@ -1043,32 +1033,19 @@ int main() {
 
     // Single-run homopolymer slip -> 0 false positives
     RLESeq hr1 = rle_encode("GCTAGAAAAATCGAT"), hr2 = rle_encode("GCTAGAAAATCGAT");
-    std::vector<uint32_t> hc; int nm = 0, ns = 0, ni = 0; std::vector<int> dp; std::vector<uint8_t> bt;
-    carina_ext::ext_banded_nw(hr1.bases.data(), (int)hr1.bases.size(), hr2.bases.data(), (int)hr2.bases.size(), 8, hc, nm, ns, ni, dp, bt);
+    std::vector<uint32_t> hc; int nm = 0, ns = 0, ni = 0;
+    v10::AlnScratchV10 work;
+    v10::banded_nw_v10(hr1.bases.data(), (int)hr1.bases.size(), hr2.bases.data(), (int)hr2.bases.size(), 8, hc, nm, ns, ni, work);
     std::vector<int32_t> hoff; compute_rle_raw_offsets(hr1, hoff);
     std::vector<LchilDiff> hdiffs;
     extract_lchil_from_cigar(hr1, hoff, hr2, 0, 0, hc, 0, 0, 0, (int)hr1.bases.size(), &hdiffs, nullptr);
     assert(hdiffs.empty());
-
-    // Exact without-replacement coalescent LLR
-    double e = 0.002;
-    assert(std::abs(coalescent_llr_biallelic(false, false, 2, 1, 1, e, e) - 5.51946) < 0.01);
-    assert(std::abs(coalescent_llr_biallelic(false, true,  2, 1, 1, e, e) + 5.51946) < 0.01);
-    assert(std::abs(coalescent_llr_biallelic(true,  true,  4, 3, 1, e, e) - 5.51747) < 0.01);
-    assert(std::abs(coalescent_llr_biallelic(false, false, 4, 3, 1, e, e) - 0.40346) < 0.01);
 
     // Sparse Ising BP: zero leakage across J=0 edge, exact inversion across repulsive edge
     auto b = solve_ising_bp(3, {10.0, 0.0, 0.0}, {{0, 1, 0.0f}, {0, 2, -20.0f}});
     assert(std::abs(b[1]) < 1e-9);
     assert(b[2] < -5.0);
 
-    // Exact RLE-walk base overlap stitching on homopolymer-rich sequence (where 1.333x fails)
-    std::string shared;
-    for (int i = 0; i < 40; ++i) shared += (i % 2 == 0) ? "AAAAACGT" : "TTTTTGCA";
-    std::string a = "CGTACGTACGTACGTA" + shared;
-    std::string c = shared + "GCTAGCTAGCTAGCTA";
-    int rle_ovl = (int)rle_encode(shared).bases.size();
-    assert(carina_ext::find_exact_base_overlap(a, c, rle_ovl) == (int)shared.size());
     return 0;
 }
 ''',
@@ -1142,8 +1119,8 @@ int main() {{
     subprocess.run([str(exe)], check=True)
 
 
-def test_v050_routing_bam_mixed_multifile_and_trio_mode_vocab(tmp_path: Path) -> None:
-    """Verify BAM+--external-mem refusal, mixed short+long multi-file refusal (both orders), and unified trio_mode vocab."""
+def test_files_of_any_kind_together_in_any_order(tmp_path: Path) -> None:
+    """FASTQ and BAM files, of long reads and of short ones, are one input whatever their order; without parents the mode says so."""
     import zlib
     core = str(CarinaAssembler(threads=2).core_bin)
     rng = np.random.default_rng(50505)
@@ -1170,14 +1147,13 @@ def test_v050_routing_bam_mixed_multifile_and_trio_mode_vocab(tmp_path: Path) ->
     bam = tmp_path / "l.bam"
     bam.write_bytes(_bgzf(bytes(buf)) + _bgzf(b""))
 
-    for cmd in (
-        [core, "--reads", str(bam), "--out", str(tmp_path / "o1.fa"), "--external-mem"],
-        [core, "--reads", f"{bam},{bam}", "--out", str(tmp_path / "o2.fa")],
-        [core, "--reads", f"{fq_long},{fq_short}", "--out", str(tmp_path / "o3.fa")],
-        [core, "--reads", f"{fq_short},{fq_long}", "--out", str(tmp_path / "o4.fa")],
-    ):
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        assert r.returncode == 2, f"Expected exit 2 for {cmd}, got {r.returncode}: {r.stderr}"
+    # Files of any kind can be given together, in any order: the reads count, not where they stand.
+    out = []
+    for k, files in enumerate(([fq_long, bam, fq_short], [fq_short, bam, fq_long], [bam, fq_short, fq_long])):
+        r = subprocess.run([core, "--reads", ",".join(map(str, files)), "--out", str(tmp_path / f"o{k}.fa"), "-t", "2"], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        out.append((tmp_path / f"o{k}.fa").read_bytes())
+    assert out[0] and out[0] == out[1] == out[2]
 
     res = assemble(fq_long, tmp_path / "ext_ok.fa", external_mem=True, threads=2)
     assert res.trio_mode == "proband_only"
@@ -1373,9 +1349,6 @@ def test_reads2_symmetry_and_empty_input_validation(tmp_path: Path) -> None:
         [core, "-1", str(empty_fq), "--maternal", str(empty_fq), "-o", str(tmp_path / "b6.fa")],
         [core, "-1", str(empty_fq), "--paternal", str(bad_gz), "-o", str(tmp_path / "b7.fa")],
         [core, "-1", str(empty_fq), "--hap1-yak", str(bad_y1), "--hap2-yak", str(bad_y2), "-o", str(tmp_path / "b8.fa")],
-        [core, "-1", str(long_bam), "--primary", str(tmp_path / "b9.pri.fa"), "-o", str(tmp_path / "b9.fa")],
-        [core, "-1", str(empty_fq), "-2", str(empty_fq), "--external-mem", "-o", str(tmp_path / "b10.fa")],
-        [core, "-1", str(empty_fq), "--maternal", str(long_fq), "--external-mem", "-o", str(tmp_path / "b11.fa")],
         [core, "-1", str(garbage_txt), "-o", str(tmp_path / "b12.fa")],
         [core, "-1", str(empty_fq), "-2", str(garbage_txt), "-o", str(tmp_path / "b13.fa")],
         [core, "-1", str(long_bam), "-2", str(short_fq), "-o", str(tmp_path / "b14.fa")],
@@ -1395,7 +1368,7 @@ def test_reads2_symmetry_and_empty_input_validation(tmp_path: Path) -> None:
     # 3. Asymmetric paired-end lengths (-1 short -2 long vs -1 long -2 short) route identically and are bit-exact
     r_sl = assemble(short_fq, tmp_path / "asym_sl.fa", reads2=long_fq, threads=4)
     r_ls = assemble(long_fq, tmp_path / "asym_ls.fa", reads2=short_fq, threads=4)
-    assert r_sl.mode == r_ls.mode == "unified_ec_phased_graph_poa"
+    assert r_sl.mode == r_ls.mode == "external_mem_sharded_wgs"
     assert r_sl.n_contigs >= 1 and r_sl.total_bp > 0
     assert (
         hashlib.sha256((tmp_path / "asym_sl.fa").read_bytes()).hexdigest()
@@ -1493,75 +1466,8 @@ def test_short_read_gap_closure_refuses_tandem_repeat_collapse(tmp_path: Path) -
             )
 
 
-def test_closed_syncmer_rc_symmetry_exact(tmp_path: Path) -> None:
-    """Verify extract_rle_canon_syncmers<15, 5> has zero RC asymmetry across 1,000 random & homopolymer-rich sequences."""
-    cpp_src = tmp_path / "check_syncmer_rc.cpp"
-    cpp_src.write_text(
-        r"""#include <iomanip>
-#include <iostream>
-#include <random>
-#include <set>
-#include <tuple>
-#include <vector>
-#include "carina/common.hpp"
-#include "carina/em_regime.hpp"
-#include "carina/carina_ec_poa.hpp"
-
-int main() {
-    using namespace carina;
-    std::mt19937_64 rng(20261221ULL);
-    const char bases[4] = {'A', 'C', 'G', 'T'};
-    int64_t tot_f = 0, tot_r = 0, mm = 0;
-    for (int t = 0; t < 1000; ++t) {
-        int L = 400 + (int)(rng() % 5000);
-        std::string s;
-        s.reserve(L);
-        if (t % 5 == 0) {
-            while ((int)s.size() < L) {
-                char b = bases[rng() & 3];
-                int r = 1 + (int)(rng() % 5);
-                s.append(r, b);
-            }
-            s.resize(L);
-        } else {
-            for (int i = 0; i < L; ++i) s.push_back(bases[rng() & 3]);
-        }
-        auto r1 = rle_encode(s);
-        auto r2 = rle_encode(revcomp(s));
-        std::vector<carina::ec_detail::RleSyncmer> f, r;
-        carina::ec_detail::extract_rle_canon_syncmers<15, 5>(r1.bases, f);
-        carina::ec_detail::extract_rle_canon_syncmers<15, 5>(r2.bases, r);
-        tot_f += (int64_t)f.size();
-        tot_r += (int64_t)r.size();
-        const int Nr = (int)r1.bases.size();
-        std::set<std::tuple<uint32_t, int32_t, uint8_t>> sf, sr;
-        for (const auto& x : f) sf.emplace(x.key, x.pos, x.ori);
-        for (const auto& x : r) sr.emplace(x.key, Nr - 15 - x.pos, (uint8_t)(1 - x.ori));
-        if (sf != sr) ++mm;
-    }
-    std::cout << "seqs=1000 fwd=" << tot_f << " rc=" << tot_r << " mismatches=" << mm << "\n";
-    return (mm == 0 && tot_f == tot_r && tot_f > 0) ? 0 : 1;
-}
-""",
-        encoding="utf-8",
-    )
-    inc_dir = Path(__file__).resolve().parents[1] / "src/carina/cpp/include"
-    bin_out = tmp_path / "check_syncmer_rc"
-    cxx = os.environ.get("CXX", "g++")
-    if shutil.which(cxx) is None:
-        pytest.skip(f"C++ compiler {cxx!r} not available")
-    cp = subprocess.run(
-        [cxx, "-O2", "-std=c++20", f"-I{inc_dir}", str(cpp_src), "-o", str(bin_out), "-lz"],
-        capture_output=True,
-        text=True,
-    )
-    assert cp.returncode == 0, f"compile failed: {cp.stderr}"
-    p = subprocess.run([str(bin_out)], check=True, capture_output=True, text=True)
-    assert "mismatches=0" in p.stdout, f"RC symmetry failed: {p.stdout}"
-
-
-def test_illumina_heavy_minority_long_regime_preserved(tmp_path: Path) -> None:
-    """Weighted count+bp stratified EM detects a minority long-read regime at >1:1,000 read ratio."""
+def test_few_long_reads_beside_many_short_ones(tmp_path: Path) -> None:
+    """10x of long reads make the assembly, however many short reads there are."""
     rng = np.random.default_rng(4040)
     g = _rand_dna(rng, 100000)
     short_r = _sample_reads(rng, [g], cov=80.0, rlen=150, err=0.002, circular=True)
@@ -1570,8 +1476,7 @@ def test_illumina_heavy_minority_long_regime_preserved(tmp_path: Path) -> None:
     out_fa = tmp_path / "ill_heavy.fa"
     _write_fq(fq, short_r + long_r)
     res = assemble(fq, out_fa, threads=4)
-    assert res.regimes_detected >= 2
-    assert any(r["mean_len"] >= 10000.0 and r["count"] >= 35 for r in res.stats["regimes"])
+    assert res.regimes_detected == 2 and res.stats["n_long_reads"] == len(long_r) and res.stats["n_short_reads"] == len(short_r)
     assert res.n_contigs <= 5
     assert res.n50 >= 50000
 
@@ -1625,8 +1530,8 @@ def test_lowhet_0p1pct_ont_diploid_preserved(tmp_path: Path) -> None:
     assert abs(res.total_bp - 440000) <= 5000
 
 
-def test_trimmed_variable_illumina_hybrid_retained(tmp_path: Path) -> None:
-    """Variable-length trimmed Illumina (35-250 bp) in a hybrid assembly is 100% retained in short regimes (zero zero-probe discard)."""
+def test_trimmed_short_reads_beside_long_ones(tmp_path: Path) -> None:
+    """Short reads of any length from 50 bases on are used beside long ones."""
     rng = np.random.default_rng(70)
     g = _rand_dna(rng, 200000)
     mut = {"A": "CGT", "C": "AGT", "G": "ACT", "T": "ACG"}
@@ -1644,9 +1549,7 @@ def test_trimmed_variable_illumina_hybrid_retained(tmp_path: Path) -> None:
     out_fa = tmp_path / "trimmed_hyb.fa"
     _write_fq(fq, ill + ont)
     res = assemble(fq, out_fa, threads=4)
-    # Every short regime covering trimmed Illumina must have eps_base <= 0.05 (zero clean reads discarded as noisy!)
-    short_kept = sum(r["count"] for r in res.stats["regimes"] if r["mean_len"] < 500.0 and r["mean_q"] >= 13.0)
-    assert short_kept >= 82000
+    assert res.stats["n_short_reads"] == sum(len(x[1]) >= 50 for x in ill)
     assert res.n_contigs <= 2
     assert abs(res.total_bp - len(g)) <= 3000
 
@@ -1685,190 +1588,33 @@ def test_dispersed_repeats_preserved_under_saturation(tmp_path: Path) -> None:
     assert abs(res2.total_bp - len(g2)) <= 3000
 
 
-def test_ext_store_full_corpus_2d_regime_separation(tmp_path: Path) -> None:
-    """External-memory store uses full-corpus 64-MiB bitsets and full 2D (log10(L), f_solid) assignment for all N reads."""
-    cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
-    if cxx is None:
-        pytest.skip("No C++20 compiler available")
-    inc = Path(__file__).resolve().parents[1] / "src" / "carina" / "cpp" / "include"
-    rng = np.random.default_rng(7702)
-    # 1. Equal-length 10-kb HiFi (0.1% err) + 10-kb ONT (5% err) with identical dummy quality 'I'
-    g = _rand_dna(rng, 200000)
-    hifi = _sample_reads(rng, [g], cov=20.0, rlen=10000, err=0.001, circular=True)
-    ont = _sample_reads(rng, [g], cov=15.0, rlen=10000, err=0.05, circular=True)
-    fq1 = tmp_path / "ext_eqlen.fq"
-    _write_fq(fq1, [(f"H_{i}", sq, "I" * len(sq)) for i, (_, sq, _) in enumerate(hifi)] +
-                   [(f"O_{i}", sq, "I" * len(sq)) for i, (_, sq, _) in enumerate(ont)])
-    # 2. >50,000-read clean long-read library (60,000 x 700 bp on 5.6-Mb genome = 7.5x total; >= 605 bp N-split floor)
-    g2 = _rand_dna(rng, 5600000)
-    short_r = _sample_reads(rng, [g2], cov=7.5, rlen=700, err=0.001, circular=True)
-    fq2 = tmp_path / "ext_100k.fq"
-    _write_fq(fq2, short_r)
-
-    cpp = tmp_path / "chk_ext_2d.cpp"
-    cpp.write_text(r"""
-#include <iostream>
-#include <vector>
-#include "carina/common.hpp"
-#include "carina/em_regime.hpp"
-#include "carina/carina_ext_store.hpp"
-int main(int argc, char** argv) {
-    carina_ext::PackedReadStore st1;
-    carina::RegimeMixture mix1;
-    if (!carina_ext::stream_load_packed_reads({argv[1]}, std::string(argv[3]) + "/s1.2bit", st1, mix1, 4)) return 2;
-    if (mix1.M < 2) { std::cerr << "FAIL M=" << mix1.M << "\n"; return 3; }
-    int min_r = 1e9, max_r = 0;
-    for (int m = 0; m < mix1.M; ++m) { min_r = std::min(min_r, mix1.regimes[m].count); max_r = std::max(max_r, mix1.regimes[m].count); }
-    // Both HiFi (~400 reads) and ONT (~300 reads) must be populated in store.meta[i].regime (length-only collapses one to 0!)
-    if (min_r < 200) { std::cerr << "FAIL 2D assignment collapsed min_r=" << min_r << " max_r=" << max_r << "\n"; return 4; }
-    st1.close_mapping();
-
-    carina_ext::PackedReadStore st2;
-    carina::RegimeMixture mix2;
-    if (!carina_ext::stream_load_packed_reads({argv[2]}, std::string(argv[3]) + "/s2.2bit", st2, mix2, 4)) return 5;
-    double best_eps = 1.0;
-    for (const auto& rp : mix2.regimes) best_eps = std::min(best_eps, rp.eps_base);
-    if (best_eps > 0.01) { std::cerr << "FAIL full-corpus bitset eps_base=" << best_eps << "\n"; return 6; }
-    st2.close_mapping();
-    std::cout << "OK M1=" << mix1.M << " min_r=" << min_r << " eps2=" << best_eps << "\n";
-    return 0;
-}
-""")
-    bin_p = tmp_path / "chk_ext_2d"
-    c_res = subprocess.run([cxx, "-O2", "-std=c++20", f"-I{inc}", str(cpp), "-o", str(bin_p), "-lz"], capture_output=True, text=True)
-    assert c_res.returncode == 0, f"compile failed:\n{c_res.stderr}"
-    r_res = subprocess.run([str(bin_p), str(fq1), str(fq2), str(tmp_path)], capture_output=True, text=True)
-    assert r_res.returncode == 0, f"ext_store 2D test failed (rc={r_res.returncode}):\n{r_res.stdout}\n{r_res.stderr}"
-
-
-def test_pre_ec_saturation_monotone_in_error_and_short_reg_preserved(tmp_path: Path) -> None:
-    """Pre-EC saturation must keep cleaner mappable reads at >= the rate of noisier reads at fixed length
-    above K_CAP=120, and Stage B must never overwrite unobserved short-regime eps_rle with ONT pool error rates."""
-    cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
-    if cxx is None:
-        pytest.skip("No C++20 compiler available")
-    inc = Path(__file__).resolve().parents[1] / "src" / "carina" / "cpp" / "include"
-    rng = np.random.default_rng(7703)
-    g = _rand_dna(rng, 60000)
-    # Fixed L=8000 bp across 3 mappable error tiers (0.5% clean, 3% mid, 8% noisy) totaling 320x (> K_CAP=120)
-    r_clean = _sample_reads(rng, [g], cov=160.0, rlen=8000, err=0.005, circular=True)
-    r_mid = _sample_reads(rng, [g], cov=80.0, rlen=8000, err=0.03, circular=True)
-    r_noisy = _sample_reads(rng, [g], cov=80.0, rlen=8000, err=0.08, circular=True)
-    fq_c, fq_m, fq_n = tmp_path / "clean.fq", tmp_path / "mid.fq", tmp_path / "noisy.fq"
-    _write_fq(fq_c, r_clean)
-    _write_fq(fq_m, r_mid)
-    _write_fq(fq_n, r_noisy)
-    cpp = tmp_path / "chk_mono_pol.cpp"
-    cpp.write_text(r"""
-#include <iostream>
-#include <string>
-#include <vector>
-#include "carina/common.hpp"
-#include "carina/em_regime.hpp"
-#include "carina/carina_ec_poa.hpp"
-int main(int argc, char** argv) {
-    if (argc < 4) return 2;
-    std::vector<carina::RawRead> reads;
-    std::vector<char> tier;
-    auto load_tier = [&](const char* p, char tag) {
-        std::vector<std::pair<std::string, std::string>> raw;
-        if (!carina::read_fastq_file(p, raw)) return false;
-        for (auto& [sq, q] : raw) {
-            carina::RawRead r;
-            r.seq = std::move(sq);
-            r.h = carina::hash_seq128(r.seq);
-            reads.push_back(std::move(r));
-            tier.push_back(tag);
-        }
-        return true;
-    };
-    if (!load_tier(argv[1], 'C') || !load_tier(argv[2], 'M') || !load_tier(argv[3], 'N')) return 2;
-    auto mix = carina::fit_regime_mixture(reads, 4);
-    // Add an unobserved short Q30 regime to verify Stage B never overwrites it with ONT eps_pool!
-    carina::RegimeParams sr;
-    sr.id = (int)mix.regimes.size();
-    sr.is_short = true;
-    sr.eps_base = 0.001;
-    sr.eps_rle = 0.0005;
-    sr.mean_len = 150.0;
-    mix.regimes.push_back(sr);
-    mix.M = (int)mix.regimes.size();
-    int short_reg_id = sr.id;
-
-    carina::correct_long_reads_poa(reads, mix, 4);
-
-    if (mix.regimes[short_reg_id].eps_rle > 0.001) {
-        std::cerr << "FAIL short_reg clobbered eps_rle=" << mix.regimes[short_reg_id].eps_rle << "\n";
-        return 3;
-    }
-    int tc = 0, kc = 0, tm = 0, km = 0, tn = 0, kn = 0;
-    for (size_t i = 0; i < reads.size(); ++i) {
-        bool kept = !reads[i].seq.empty();
-        if (tier[i] == 'C') { ++tc; if (kept) ++kc; }
-        else if (tier[i] == 'M') { ++tm; if (kept) ++km; }
-        else if (tier[i] == 'N') { ++tn; if (kept) ++kn; }
-    }
-    double rc = (double)kc / std::max(1, tc);
-    double rm = (double)km / std::max(1, tm);
-    double rn = (double)kn / std::max(1, tn);
-    std::cout << "kept rates: clean=" << rc << " (" << kc << "/" << tc << ") mid=" << rm << " (" << km << "/" << tm
-              << ") noisy=" << rn << " (" << kn << "/" << tn << ") short_eps=" << mix.regimes[short_reg_id].eps_rle << "\n";
-    if (!(rc >= rm && rm >= rn && rc > 0.40 && rn < rc)) return 4;
-    return 0;
-}
-""")
-    bin_p = tmp_path / "chk_mono_pol"
-    c_res = subprocess.run([cxx, "-O2", "-std=c++20", *_cxx_omp_flags(), f"-I{inc}", str(cpp), "-o", str(bin_p), "-lz"], capture_output=True, text=True)
-    assert c_res.returncode == 0, f"compile failed:\n{c_res.stderr}"
-    r_res = subprocess.run([str(bin_p), str(fq_c), str(fq_m), str(fq_n)], capture_output=True, text=True)
-    assert r_res.returncode == 0, f"monotone/short_reg test failed (rc={r_res.returncode}):\n{r_res.stdout}\n{r_res.stderr}"
-
-
-def test_single_strand_motif_error_at_180x_under_saturation(tmp_path: Path) -> None:
-    """When Pre-EC saturation compacts >120x reads, cur_phys_neg must stay aligned with compacted reads so
-    single-strand systematic ONT errors are suppressed instead of spawning tens of thousands of false poly_sites."""
-    import re
-    from carina.assembler import find_or_build_core
-
+def test_errors_that_one_strand_repeats_are_no_copies(tmp_path: Path) -> None:
+    """At one place in 250 half of the reads of one strand have the same wrong base, at a depth of 200: that is one sequence, not several."""
     rng = np.random.default_rng(7709)
     g = _rand_dna(rng, 150000)
-    # Deterministic genome-coordinate single-strand motif error (every 40th bp on forward strand only, 50% rate):
-    # with intact cur_phys_neg, strand-bias screen suppresses it; with scrambled cur_phys_neg, Round-1 poly_sites explodes!
-    raw = _sample_reads(rng, [g], cov=200.0, rlen=6000, err=0.015, circular=True)
-    rc_t = str.maketrans("ACGTNacgtn", "TGCANtgcan")
     gg = g + g
-    # Sample directly from known genome coordinates so motif errors align in exact pileup columns!
-    rds = []
-    n_r = int(200.0 * len(g) / 6000.0)
     bases = "ACGT"
-    for idx in range(n_r):
+    rds = []
+    for idx in range(int(200.0 * len(g) / 6000.0)):
         pos = int(rng.integers(0, len(g)))
         sq = list(gg[pos : pos + 6000])
-        is_fwd = (idx % 2 == 0)
+        forward = idx % 2 == 0
+        noise = rng.random(len(sq))
         for j in range(len(sq)):
-            if rng.random() < 0.015:
+            if noise[j] < 0.015:
                 sq[j] = bases[(bases.index(sq[j]) + int(rng.integers(1, 4))) & 3]
-            elif is_fwd and ((pos + j) % 40 == 0) and rng.random() < 0.50:
+            elif forward and (pos + j) % len(g) % 250 == 0 and rng.random() < 0.50:
                 sq[j] = bases[(bases.index(sq[j]) + 1) & 3]
         s = "".join(sq)
-        if not is_fwd:
-            s = s.translate(rc_t)[::-1]
-        rds.append((f"r{idx}", s, "I" * len(s)))
-    fq = tmp_path / "strand180.fq"
-    out_fa = tmp_path / "strand180.fa"
+        rds.append((f"r{idx}", s if forward else _revcomp(s), "I" * len(s)))
+    fq = tmp_path / "one_strand.fq"
     _write_fq(fq, rds)
-    core = find_or_build_core()
-    p = subprocess.run([str(core), "--reads", str(fq), "--out", str(out_fa), "--threads", "4"], capture_output=True, text=True)
-    assert p.returncode == 0, p.stderr[-800:]
-    m = re.search(r"poly_r1=(\d+)\s+poly_r2=(\d+)", p.stderr)
-    assert m is not None, f"missing poly_r1/poly_r2 log line:\n{p.stderr[-800:]}"
-    poly_r1, poly_r2 = int(m.group(1)), int(m.group(2))
-    assert poly_r1 <= 2000, f"scrambled strands inflated Round-1 poly_sites: poly_r1={poly_r1}, poly_r2={poly_r2}"
-    assert poly_r2 <= 500, f"scrambled strands inflated Round-2 poly_sites: poly_r1={poly_r1}, poly_r2={poly_r2}"
-    lines = out_fa.read_text().splitlines()
-    n_ctgs = sum(1 for ln in lines if ln.startswith(">"))
-    tot_bp = sum(len(ln.strip()) for ln in lines if not ln.startswith(">"))
-    assert n_ctgs == 1 and abs(tot_bp - len(g)) <= 1000
+    res = assemble(fq, tmp_path / "one_strand.fa", threads=4)
+    assert res.n_contigs == 1 and res.n_circular == 1 and abs(res.total_bp - len(g)) <= 5
+    seq = "".join(ln.strip() for ln in (tmp_path / "one_strand.fa").read_text().splitlines() if ln[0] != ">")
+    have = {(seq + seq[:30])[i : i + 31] for i in range(len(seq))}
+    have |= {_revcomp(x) for x in have}
+    assert sum(gg[i : i + 31] not in have for i in range(len(g))) <= 31
 
 
 def test_noisy_chr_beside_high_copy_plasmid(tmp_path: Path) -> None:
@@ -1965,46 +1711,6 @@ def test_noisy_closely_spaced_repeats_not_broken_by_saturation(tmp_path: Path) -
     assert abs(res.total_bp - len(g)) <= 2000
 
 
-def test_pre_ec_thin_sampling_high_gbp_preserves_genome(tmp_path: Path) -> None:
-    """Thin-sampling guard: when corpus thinning reduces expected probes per 1,500-RLE-bp window below 8 (pre_shift >= 8,
-    >= 8.6 Gbp), Pre-EC saturation skips cleanly so genome recovery never collapses under thin sampling."""
-    cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
-    if cxx is None:
-        pytest.skip("No C++20 compiler available")
-    src_root = Path(__file__).resolve().parents[1] / "src" / "carina" / "cpp"
-    inc_copy = tmp_path / "inc" / "carina"
-    inc_copy.mkdir(parents=True)
-    for f in (src_root / "include" / "carina").glob("*.hpp"):
-        shutil.copyfile(f, inc_copy / f.name)
-    ec_p = inc_copy / "carina_ec_poa.hpp"
-    ec_s = ec_p.read_text()
-    assert "uint32_t pre_shift = 4; // 1/16 minimum" in ec_s
-    ec_p.write_text(ec_s.replace("uint32_t pre_shift = 4; // 1/16 minimum", "uint32_t pre_shift = 9; // emulated >=8.6 Gbp", 1))
-    bin_p = tmp_path / "carina_thin9"
-    subprocess.run(
-        [cxx, "-O2", "-std=c++20", *_cxx_omp_flags(), f"-I{tmp_path / 'inc'}", f"-I{src_root / 'include'}", str(src_root / "src" / "main.cpp"), "-o", str(bin_p), "-lz"],
-        check=True,
-    )
-    rng = np.random.default_rng(7723)
-    rep = _rand_dna(rng, 1400)
-    g = "".join(_rand_dna(rng, 5200) + rep for _ in range(40))
-    gg = g + g
-    fq = tmp_path / "thin9.fq"
-    out_fa = tmp_path / "thin9.fa"
-    bases = "ACGT"
-    with fq.open("w") as f:
-        for idx in range(int(40.0 * len(g) / 8000.0)):
-            pos = int(rng.integers(0, len(g)))
-            sq = list(gg[pos : pos + 8000])
-            for mp in rng.integers(0, 8000, size=int(rng.binomial(8000, 0.002))):
-                sq[mp] = bases[(bases.index(sq[mp]) + int(rng.integers(1, 4))) & 3]
-            s = "".join(sq)
-            f.write(f"@r{idx}\n{s}\n+\n{'I' * len(s)}\n")
-    p = subprocess.run([str(bin_p), "--reads", str(fq), "--out", str(out_fa), "--threads", "4"], capture_output=True, text=True, check=True)
-    assert "Pre-EC windowed quality-first backbone saturation" not in p.stderr
-    tot_bp = sum(len(ln.strip()) for ln in out_fa.read_text().splitlines() if ln.strip() and not ln.startswith(">"))
-    assert tot_bp >= int(0.98 * len(g)), f"thin sampling deleted genome: {tot_bp} vs {len(g)}"
-
 def _named_ctgs(path: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     name = ""
@@ -2048,7 +1754,7 @@ def test_unphased_joins_are_listed(tmp_path: Path) -> None:
 
 
 def test_unphased_joins_empty_where_nothing_is_guessed(tmp_path: Path) -> None:
-    """Without a homozygous stretch longer than the reads no join is guessed; other engines refuse the option."""
+    """Without a homozygous stretch longer than the reads no join is guessed, whatever the error rate of the reads."""
     rng = np.random.default_rng(40415)
     h1 = _rand_dna(rng, 80000)
     reads = _sample_reads(rng, [h1, _mutate(rng, h1, 0.005)], cov=20.0, rlen=10000, err=0.001, circular=False)
@@ -2056,47 +1762,34 @@ def test_unphased_joins_empty_where_nothing_is_guessed(tmp_path: Path) -> None:
     _write_fq(fq, reads)
     assemble(fq, tmp_path / "all.fa", out_unphased_joins=bed, external_mem=True, threads=4)
     assert bed.exists() and bed.read_text() == ""
-    noisy = tmp_path / "noisy.fq"  # these go to the engine for noisy reads
+    noisy = tmp_path / "noisy.fq"
     _write_fq(noisy, _sample_reads(rng, [h1], cov=20.0, rlen=10000, err=0.05, circular=False))
-    with pytest.raises(RuntimeError, match="unphased-joins"):
-        assemble(noisy, tmp_path / "x.fa", out_unphased_joins=bed, threads=2)
+    assemble(noisy, tmp_path / "noisy.fa", out_unphased_joins=bed, threads=4)
+    assert bed.exists() and bed.read_text() == ""
 
 
 
-def test_fixed_limit_fail_fast_and_alln_primary(tmp_path: Path) -> None:
-    """Verify deterministic RLIMIT_AS exit-2 fail-fast guard and all-N --primary refusal without --external-mem."""
-    import os, resource
 
-    core = str(CarinaAssembler(threads=1).core_bin)
-    # 1. All-N without --external-mem + --primary must exit 2 immediately (no auto-switch)
-    all_n_fq = tmp_path / "all_n_pri.fq"
+def test_reads_without_a_known_base_give_no_contig(tmp_path: Path) -> None:
+    """Reads that are N throughout are no error: every file that was asked for is written, and empty."""
+    all_n_fq = tmp_path / "all_n.fq"
     _write_fq(all_n_fq, [(f"n{i}", "N" * 1000, "I" * 1000) for i in range(10)])
-    p_pri = subprocess.run(
-        [core, "--reads", str(all_n_fq), "--out", str(tmp_path / "o.fa"), "--primary", str(tmp_path / "p.fa"), "--threads", "1"],
-        capture_output=True, text=True,
-    )
-    assert p_pri.returncode == 2
+    core = str(CarinaAssembler(threads=1).core_bin)
+    p = subprocess.run([core, "--reads", str(all_n_fq), "--out", str(tmp_path / "o.fa"), "--primary", str(tmp_path / "p.fa"), "--threads", "1"], capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+    assert (tmp_path / "o.fa").read_bytes() == b"" and (tmp_path / "p.fa").read_bytes() == b""
 
-    # 2. 20 Mb high-error random-sequence FASTQ (emp_eps_hpc > 0.005 -> in-memory engine; 640 MiB est > 512 MiB RLIMIT_AS)
-    #    must exit 2 and cite --external-mem (Linux only: Apple Silicon XNU rejects RLIMIT_AS=512 MiB with EINVAL)
-    if sys.platform.startswith("linux"):
-        big_fq = tmp_path / "big20m.fq"
-        rng_lim = np.random.default_rng(1494)
-        bases_lim = np.frombuffer(b"ACGT", dtype=np.uint8)
-        with big_fq.open("w", encoding="utf-8") as fh:
-            for i in range(20000):
-                seq = bases_lim[rng_lim.integers(0, 4, size=1000)].tobytes().decode("ascii")
-                fh.write(f"@r{i}\n{seq}\n+\n{'I' * 1000}\n")
-        lim_bytes = 512 * 1024 * 1024
-        env = dict(os.environ, OMP_NUM_THREADS="1")
-        soft, hard = resource.getrlimit(resource.RLIMIT_AS)
-        if hard == resource.RLIM_INFINITY or hard >= lim_bytes:
-            p_lim = subprocess.run(
-                [core, "--reads", str(big_fq), "--out", str(tmp_path / "big.fa"), "--threads", "1"],
-                capture_output=True, text=True, env=env,
-                preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (lim_bytes, hard)),
-            )
-            assert p_lim.returncode == 2, f"Expected exit 2, got {p_lim.returncode}: {p_lim.stderr}"
-            assert "--external-mem" in p_lim.stderr
-            assert "est_b2_gib=" in p_lim.stderr and "limit_gib=" in p_lim.stderr
 
+def test_a_read_of_long_homopolymers_beside_others(tmp_path: Path) -> None:
+    """A read that is hardly longer than a few homopolymers does not disturb the assembly of the others."""
+    rng = np.random.default_rng(42)
+    ref = _rand_dna(rng, 10_000)
+    reads = []
+    for i in range(45):
+        n = int(rng.integers(4000, 5500)); at = int(rng.integers(0, len(ref) - n))
+        reads.append((f"r{i}", ref[at : at + n], "I" * n))
+    tail = "".join(b * 200 for b in "ACGTA")
+    fq = tmp_path / "hp.fq"
+    _write_fq(fq, reads + [("tail", tail, "I" * len(tail))])
+    res = assemble(fq, tmp_path / "asm.fa", threads=1)
+    assert res.n_contigs >= 1 and res.total_bp > 8000

@@ -486,10 +486,9 @@ static inline HpcSpectrum estimate_hpc_spectrum_from_file_masked(const std::stri
 
 static inline HpcSpectrum estimate_hpc_spectrum_from_file(const std::string& path) {
     HpcSpectrum s = estimate_hpc_spectrum_from_file_masked(path, HpcSpectrumAccumulator::kSubsampleMask);
-    if (s.ok && s.total_rle >= (uint64_t)HpcSpectrumAccumulator::kSpecK &&
-        (s.total_rle < HpcSpectrumAccumulator::kTinyStoreRle ||
-         (s.samp_uniq < HpcSpectrumAccumulator::kMinSampUniq &&
-          s.total_rle < HpcSpectrumAccumulator::kTinyRetryRle))) {
+    if (s.ok && s.samp_uniq < HpcSpectrumAccumulator::kMinSampUniq &&
+        s.total_rle >= (uint64_t)HpcSpectrumAccumulator::kSpecK &&
+        s.total_rle < HpcSpectrumAccumulator::kTinyRetryRle) {
         return estimate_hpc_spectrum_from_file_masked(path, 0ULL);
     }
     return s;

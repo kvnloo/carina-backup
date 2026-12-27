@@ -1,3 +1,4 @@
+#include "parent_rows.hpp"
 #include "carina/common.hpp"
 #include "carina/carina_ext_store.hpp"
 #include "carina/v10/types.hpp"
@@ -45,7 +46,7 @@ static bool build_store(const std::string& p, const std::vector<std::string>& se
     return st.finalize_and_mmap(false);
 }
 
-// Every sequence gets a second read inside it: half of it, contained. (A contig needs two reads.)
+// Every sequence gets a second read inside it: half of it, contained. And if the depth is not given it is 16: a contig needs three reads.
 static std::vector<std::string> with_second_reads(std::vector<std::string> seqs) {
     const size_t n = seqs.size();
     for (size_t i = 0; i < n; ++i) seqs.push_back(seqs[i].substr(0, seqs[i].size() / 2));
@@ -55,14 +56,15 @@ static void mark_second_reads(carina::v10::OvlGraph& ovl, const carina_ext::Pack
     const size_t n = st.size() / 2;
     auto twice = [&](auto& v) { v.resize(n); v.insert(v.end(), v.begin(), v.begin() + (std::ptrdiff_t)n); };
     ovl.n_reads = (uint32_t)(2 * n);
-    twice(ovl.is_chimeric); twice(ovl.k_loc); twice(ovl.hap_depth); twice(ovl.tot_depth); twice(ovl.compat_depth); twice(ovl.med_kmer_occ);
+    if (ovl.compat_depth.empty()) ovl.compat_depth.assign(n, 16.f);
+    twice(ovl.k_loc); twice(ovl.hap_depth); twice(ovl.tot_depth); twice(ovl.compat_depth); twice(ovl.med_kmer_occ);
     ovl.is_contained.assign(2 * n, 0u);
     ovl.cont_parent.assign(2 * n, {});
     for (size_t i = 0; i < n; ++i) {
         ovl.is_contained[n + i] = 1u;
         ovl.cont_parent[n + i].parent = (uint32_t)i;
         ovl.cont_parent[n + i].p_end = st.meta[n + i].rle_len;
-        ovl.containers.push_back({(uint32_t)(n + i), (uint32_t)i});
+        ovl.containers.push_back({(uint32_t)(n + i), (uint32_t)i, st.meta[n + i].rle_len / 2});
     }
 }
 
@@ -108,11 +110,13 @@ static void add_trio_hapmers(
         if (!ok) continue;
         uint64_t y = (xf < xr) ? xf : xr;
         uint64_t x = carina_ext::TrioYakFilter::yak_hash64(y, k_mask);
-        auto& bv = trio.fbuckets[(size_t)(x & 0xFFFFULL)];
+        auto& bucket = trio.fbuckets[(size_t)(x & 0xFFFFULL)];
+        auto bv = bucket.entries();
         uint64_t entry = ((x >> 16) << 1) | (is_h2 ? 1ULL : 0ULL);
         auto it = std::lower_bound(bv.begin(), bv.end(), entry);
         if (it == bv.end() || (*it >> 1) != (entry >> 1)) {
             bv.insert(it, entry);
+            bucket.assign(bv);
             ++added;
         }
     }
@@ -124,7 +128,7 @@ static bool test_trio_autocorr() {
     carina_ext::PackedReadStore st;
     { bool _ok = build_store(test_tmp_dir() + "/tmp_ac.2bit", {rand_dna(rng, 10000)}, st); if (!_ok) { std::cerr << "build_store failed\n"; return false; } }
     carina::v10::OvlGraph ovl;
-    ovl.n_reads = 1; ovl.is_contained = {0}; ovl.is_chimeric = {0}; ovl.cont_parent = {{}};
+    ovl.n_reads = 1; ovl.is_contained = {0}; ovl.cont_parent = {{}};
     ovl.k_loc = {1}; ovl.hap_depth = {32.f}; ovl.tot_depth = {32.f}; ovl.compat_depth = {32.f};
     ovl.med_kmer_occ = {32.f}; ovl.idx_med_occ = 32.0;
     carina_ext::TrioYakFilter trio;
@@ -151,7 +155,8 @@ static bool test_empty_drop_accounting() {
     carina::v10::OvlGraph ovl;
     ovl.n_reads = 1;
     ovl.is_contained = {0u};
-    ovl.is_chimeric = {0u};
+    ovl.cont_parent.assign(1, {});
+    ovl.k_loc = {1u};
     ovl.hap_depth = {1.0f};
     ovl.tot_depth = {1.0f}; // strictly isolated & < 1.5
     ovl.compat_depth = {0.5f};
@@ -210,7 +215,7 @@ static bool test_balance_owner_not_confident() {
     carina_ext::PackedReadStore st;
     if (!build_store(test_tmp_dir() + "/tmp_bal_conf.2bit", with_second_reads({s0, s1}), st)) return false;
     carina::v10::OvlGraph ovl;
-    ovl.n_reads = 2; ovl.is_contained = {0, 0}; ovl.is_chimeric = {0, 0}; ovl.cont_parent.assign(2, {});
+    ovl.n_reads = 2; ovl.is_contained = {0, 0}; ovl.cont_parent.assign(2, {});
     ovl.hap_depth = {16.f, 16.f}; ovl.compat_depth = {16.f, 16.f}; ovl.tot_depth = {16.f, 16.f};
     ovl.med_kmer_occ = {32.f, 32.f}; ovl.k_loc = {2, 2}; ovl.idx_med_occ = 32.0;
     ovl.repulsive_pairs.push_back({0, 1, -30.0f});
@@ -239,7 +244,7 @@ static bool test_confident_owner_sign_match() {
     carina_ext::PackedReadStore st;
     if (!build_store(test_tmp_dir() + "/tmp_conf_sign.2bit", with_second_reads({s0, s1, s2, s3}), st)) return false;
     carina::v10::OvlGraph ovl;
-    ovl.n_reads = 4; ovl.is_contained.assign(4, 0); ovl.is_chimeric.assign(4, 0); ovl.cont_parent.assign(4, {});
+    ovl.n_reads = 4; ovl.is_contained.assign(4, 0); ovl.cont_parent.assign(4, {});
     ovl.hap_depth = {16.f, 16.f, 16.f, 16.f};
     ovl.compat_depth = {16.f, 16.f, 16.f, 16.f};
     ovl.tot_depth = {16.f, 16.f, 16.f, 16.f};
@@ -303,7 +308,7 @@ static bool test_unrooted_component_pooled_orientation() {
     carina_ext::PackedReadStore st;
     if (!build_store(test_tmp_dir() + "/tmp_pool_ori.2bit", with_second_reads({s0, s1}), st)) return false;
     carina::v10::OvlGraph ovl;
-    ovl.n_reads = 2; ovl.is_contained = {0, 0}; ovl.is_chimeric = {0, 0}; ovl.cont_parent.assign(2, {});
+    ovl.n_reads = 2; ovl.is_contained = {0, 0}; ovl.cont_parent.assign(2, {});
     ovl.repulsive_pairs.push_back({0, 1, -200.0f});
     carina_ext::TrioYakFilter trio; trio.active = true; trio.k = 31;
     mark_second_reads(ovl, st);
@@ -357,7 +362,7 @@ static bool test_owner_no_trio_double_count() {
     carina_ext::PackedReadStore st;
     if (!build_store(test_tmp_dir() + "/tmp_no_dbl.2bit", with_second_reads({s0, s1}), st)) return false;
     carina::v10::OvlGraph ovl;
-    ovl.n_reads = 2; ovl.is_contained = {0, 0}; ovl.is_chimeric = {0, 0}; ovl.cont_parent.assign(2, {});
+    ovl.n_reads = 2; ovl.is_contained = {0, 0}; ovl.cont_parent.assign(2, {});
     carina_ext::TrioYakFilter trio;
     add_trio_hapmers(trio, s0, 1000, 200, true); // strongly maternal
     add_trio_hapmers(trio, s1, 1000, 6, false);  // weak paternal (llr ~ +0.537)
@@ -405,7 +410,7 @@ static bool test_unrooted_weak_pooled_tiebreak() {
     carina_ext::PackedReadStore st;
     if (!build_store(test_tmp_dir() + "/tmp_weak_pool.2bit", with_second_reads({s0, s1}), st)) return false;
     carina::v10::OvlGraph ovl;
-    ovl.n_reads = 2; ovl.is_contained = {0, 0}; ovl.is_chimeric = {0, 0}; ovl.cont_parent.assign(2, {});
+    ovl.n_reads = 2; ovl.is_contained = {0, 0}; ovl.cont_parent.assign(2, {});
     ovl.repulsive_pairs.push_back({0, 1, -200.0f});
     carina_ext::TrioYakFilter trio;
     add_trio_hapmers(trio, s0, 1000, 4, true);
@@ -456,7 +461,7 @@ static bool test_no_2n_demote_preserves_two_n_bridge() {
     // Skew interior reads strongly toward hap2 (0/8/0 on indices 1..8) as in asymmetric dropout.
     for (int i = 1; i <= 8; ++i) st.meta[(size_t)i].trio_hap = 2u;
     carina::v10::OvlGraph ovl;
-    ovl.n_reads = 10; ovl.is_contained.assign(10, 0); ovl.is_chimeric.assign(10, 0);
+    ovl.n_reads = 10; ovl.is_contained.assign(10, 0);
     ovl.cont_parent.resize(10); ovl.k_loc.assign(10, 1);
     ovl.hap_depth.assign(10, 30.f); ovl.tot_depth.assign(10, 30.f);
     ovl.compat_depth.assign(10, 30.f); ovl.med_kmer_occ.assign(10, 30.f);
@@ -472,7 +477,6 @@ static bool test_no_2n_demote_preserves_two_n_bridge() {
     auto& U = eng.unitigs[0];
     U.id = 0; U.alive = true; U.duplicated = false; U.est_bp = 60000; U.sum_read_bp = 100000;
     U.mean_compat = 30.0f; U.mean_mocc = 30.0f;
-    U.read_trio1 = 0; U.read_trio2 = 8;
     for (int32_t i = 0; i < 10; ++i) U.onodes.push_back(2 * i);
 
     // (a) Direct classify_copy_number check at 2n depth when trio is active.
@@ -506,7 +510,7 @@ static bool test_no_2n_demote_1n_high_cov_phase_safe() {
     carina_ext::PackedReadStore st;
     if (!build_store(test_tmp_dir() + "/tmp_no2n_em.2bit", with_second_reads({s0, s1}), st)) return false;
     carina::v10::OvlGraph ovl;
-    ovl.n_reads = 2; ovl.is_contained = {0, 0}; ovl.is_chimeric = {0, 0}; ovl.cont_parent.assign(2, {});
+    ovl.n_reads = 2; ovl.is_contained = {0, 0}; ovl.cont_parent.assign(2, {});
     carina_ext::TrioYakFilter trio;
     // s0: strong paternal (HAP1) even at 2x depth fluctuation (mean_compat=30); s1: unphased (0:0) 2n.
     add_trio_hapmers(trio, s0, 1000, 160, false);
@@ -564,159 +568,6 @@ static bool test_no_2n_demote_1n_high_cov_phase_safe() {
     return ok;
 }
 
-// Permanent test: strictly mirror-symmetric cumulative hap-mer changepoint LLR split.
-static bool test_mirror_symmetric_changepoint() {
-    using carina::v10::find_mirror_symmetric_trio_split;
-    const double thr = carina::v10::strong_trio_llr_threshold();
-    auto rev_check = [&](const std::vector<uint64_t>& p, const std::vector<uint64_t>& m,
-                         const std::vector<carina::Hash128>& h) -> std::pair<carina::v10::TrioChangepointResult, bool> {
-        auto rf = find_mirror_symmetric_trio_split(p, m, h, 1.0, thr);
-        std::vector<uint64_t> rp(p.rbegin(), p.rend()), rm(m.rbegin(), m.rend());
-        std::vector<carina::Hash128> rh(h.rbegin(), h.rend());
-        auto rr = find_mirror_symmetric_trio_split(rp, rm, rh, 1.0, thr);
-        bool sym = (rf.cut == 0) ? (rr.cut == 0) : (rr.cut == p.size() - rf.cut && rr.left_hap == rf.right_hap && rr.right_hap == rf.left_hap);
-        return {rf, sym};
-    };
-    auto mk_h = [](size_t k, uint64_t seed = 0x1000ULL) {
-        std::vector<carina::Hash128> h(k);
-        for (size_t i = 0; i < k; ++i) h[i] = {seed + i * 7919ULL, (seed ^ 0x9e3779b9ULL) + i * 104729ULL};
-        return h;
-    };
-    auto [r_pure, s_pure] = rev_check({50,50,50,50,50,50}, {0,0,0,0,0,0}, mk_h(6));
-    const bool ok1 = (r_pure.cut == 0 && s_pure);
-    auto [r_as, s_as] = rev_check({40,40,40,0,0,0,0,0,0,0}, {0,0,0,40,40,40,40,40,40,40}, mk_h(10));
-    const bool ok2 = (r_as.cut == 3 && r_as.left_hap == 1 && r_as.right_hap == 2 && s_as);
-    auto [r_odd, s_odd] = rev_check({40,0,0,0}, {0,0,0,40}, mk_h(4));
-    const bool ok3 = (r_odd.cut == 2 && s_odd);
-    auto [r_ev, s_ev] = rev_check({40,0,0}, {0,0,40}, mk_h(3));
-    const bool ok4 = ((r_ev.cut == 1 || r_ev.cut == 2) && s_ev);
-    std::vector<carina::Hash128> hp = {{7,7}, {9,9}, {7,7}};
-    auto [r_pal, s_pal] = rev_check({40,0,0}, {0,0,40}, hp);
-    const bool ok5 = (r_pal.cut == 0 && s_pal);
-    // Randomized mirror-symmetry check across 40 synthetic chimeric & mixed vectors
-    std::mt19937_64 rng(88421ULL);
-    bool ok6 = true;
-    for (int t = 0; t < 40; ++t) {
-        const size_t k = 4 + (size_t)(rng() % 14);
-        std::vector<uint64_t> p(k, 0), m(k, 0);
-        const size_t cp = 1 + (size_t)(rng() % (k - 1));
-        for (size_t i = 0; i < k; ++i) {
-            if (i < cp) { p[i] = 10 + (rng() % 40); m[i] = rng() % 3; }
-            else        { m[i] = 10 + (rng() % 40); p[i] = rng() % 3; }
-        }
-        auto [rr, sr] = rev_check(p, m, mk_h(k, 0x3000ULL + (uint64_t)t * 97ULL));
-        (void)rr;
-        if (!sr) ok6 = false;
-    }
-    const bool ok = ok1 && ok2 && ok3 && ok4 && ok5 && ok6;
-    std::cout << "[test_mirror_symmetric_changepoint] pure=" << ok1 << " asym=" << ok2
-              << " odd=" << ok3 << " even=" << ok4 << " pal=" << ok5 << " rand=" << ok6
-              << (ok ? " -> PASS" : " -> FAIL") << "\n";
-    return ok;
-}
-
-// Permanent test: iterative unitig-level Trio dovetail filter restores a same-phase edge hidden
-// behind an opposite-phase overhang-SNP edge during Myers transitive reduction, leaves TWO_N
-// homozygous desert bridge edges untouched even under skewed hap-mer counts, self-stops cleanly,
-// and is invariant under dovetail-order permutation.
-static bool test_iter_trio_filter_and_2n_bridge() {
-    std::mt19937_64 rng(77412ULL);
-    const char* bases = "ACGT";
-    auto rand_seq = [&](size_t len) {
-        std::string s(len, 'A');
-        for (size_t i = 0; i < len; ++i) s[i] = bases[rng() & 3u];
-        return s;
-    };
-    // 7-read diploid bubble between TWO_N left bridge (r6) and TWO_N right bridge (r3):
-    //   r6[2n] -> r0[MAT], r6[2n] -> r4[PAT]
-    //   r4[PAT] -> r1[PAT] -> r5[PAT] -> r3[2n]
-    //   r0[MAT] -> r2[MAT] -> r3[2n]  (true same-phase edge r0->r2, shorter overlap)
-    //   r0[MAT] -> r1[PAT] -> r2[MAT] (cross-phase overhang-SNP edges hiding r0->r2 under Myers TR!)
-    // Even with skewed PAT hap-mers planted on TWO_N bridges r6 and r3, TWO_N edges must stay intact!
-    std::vector<std::string> seqs(7);
-    for (size_t i = 0; i < 7; ++i) seqs[i] = rand_seq(2400);
-    carina_ext::TrioYakFilter tf;
-    tf.k = 15;
-    tf.k_mask = (1ULL << (2 * tf.k)) - 1ULL;
-    tf.fbuckets.assign(carina_ext::TrioYakFilter::FAST_BKTS, {});
-    tf.active = true;
-    auto add_kmer = [&](const std::string& km, uint64_t hap_bit) {
-        uint64_t xf = 0, xr = 0;
-        const int sh = (tf.k - 1) * 2;
-        for (int j = 0; j < tf.k; ++j) {
-            uint64_t b = (km[j]=='A')?0:(km[j]=='C')?1:(km[j]=='G')?2:3;
-            xf = ((xf << 2) | b) & tf.k_mask;
-            xr = (xr >> 2) | ((3ULL - b) << sh);
-        }
-        uint64_t y = (xf < xr) ? xf : xr;
-        uint64_t x = carina_ext::TrioYakFilter::yak_hash64(y, tf.k_mask);
-        tf.fbuckets[(size_t)(x & carina_ext::TrioYakFilter::FAST_MASK)].push_back(((x >> carina_ext::TrioYakFilter::FAST_BITS) << 1) | hap_bit);
-    };
-    for (int r : {0, 2}) for (size_t p = 200; p <= 600; p += 1) add_kmer(seqs[(size_t)r].substr(p, 15), 1ULL); // MAT
-    for (int r : {1, 4, 5, 3, 6}) for (size_t p = 200; p <= 600; p += 1) add_kmer(seqs[(size_t)r].substr(p, 15), 0ULL); // PAT (incl. skewed 2n!)
-    for (auto& bv : tf.fbuckets) {
-        std::sort(bv.begin(), bv.end());
-        bv.erase(std::unique(bv.begin(), bv.end()), bv.end());
-    }
-
-    auto run_case = [&](bool reverse_edge_order) -> std::tuple<bool, bool, bool, size_t> {
-        carina_ext::PackedReadStore st;
-        const std::string p2 = test_tmp_dir() + (reverse_edge_order ? "/iter_rev.2bit" : "/iter_fwd.2bit");
-        if (!build_store(p2, seqs, st)) return {false, false, false, 0};
-        carina::v10::OvlGraph ovl;
-        ovl.ok = true;
-        ovl.is_contained.assign(7, 0u);
-        ovl.is_chimeric.assign(7, 0u);
-        ovl.tot_depth    = {16.f, 16.f, 16.f, 32.f, 16.f, 16.f, 32.f};
-        ovl.compat_depth = {16.f, 16.f, 16.f, 32.f, 16.f, 16.f, 32.f};
-        ovl.hap_depth    = {16.f, 16.f, 16.f, 32.f, 16.f, 16.f, 32.f};
-        ovl.k_loc.assign(7, 1u);
-        auto mk_e = [&](uint32_t u, uint32_t v, uint32_t ov_bp) {
-            carina::v10::OvlEdge e{};
-            e.u = u; e.v = v;
-            e.u_beg = st.meta[u].rle_len - ov_bp; e.u_end = st.meta[u].rle_len;
-            e.v_beg = 0; e.v_end = ov_bp;
-            e.flags = 2u; // u_suffix=1, rc=0 -> u+ -> v+
-            e.score = (float)ov_bp;
-            return e;
-        };
-        auto ov_f = [&](uint32_t u, uint32_t v, int num, int den) {
-            return std::min(st.meta[u].rle_len, st.meta[v].rle_len) * (uint32_t)num / (uint32_t)den;
-        };
-        ovl.dovetails = {
-            mk_e(6, 0, ov_f(6, 0, 1, 2)), mk_e(6, 4, ov_f(6, 4, 1, 2)),
-            mk_e(4, 1, ov_f(4, 1, 1, 2)), mk_e(1, 5, ov_f(1, 5, 1, 2)),
-            mk_e(0, 1, ov_f(0, 1, 3, 5)), mk_e(1, 2, ov_f(1, 2, 3, 5)),
-            mk_e(0, 2, ov_f(0, 2, 1, 5)),
-            mk_e(2, 3, ov_f(2, 3, 1, 2)), mk_e(5, 3, ov_f(5, 3, 1, 2)),
-            mk_e(3, 6, ov_f(3, 6, 1, 2)),
-        };
-        if (reverse_edge_order) std::reverse(ovl.dovetails.begin(), ovl.dovetails.end());
-        const size_t dropped = carina::v10::filter_trio_dovetails_iterative(st, ovl, tf, 2);
-        bool has02 = false, has60 = false, has23 = false, has_cross = false;
-        for (const auto& e : ovl.dovetails) {
-            if (e.u == 0 && e.v == 2) has02 = true;
-            if (e.u == 6 && e.v == 0) has60 = true;
-            if (e.u == 2 && e.v == 3) has23 = true;
-            if ((e.u == 0 && e.v == 1) || (e.u == 1 && e.v == 2)) has_cross = true;
-        }
-        carina::v10::AssemblyOutput out;
-        carina::v10::detail::StringGraphEngine eng(st, ovl, tf, 2);
-        const bool built = eng.build_initial_graph(out);
-        st.close_mapping();
-        std::remove(p2.c_str());
-        return {built && has02 && !has_cross, has60 && has23, ovl.dovetails.size() == 8, dropped};
-    };
-
-    auto [ok_r02_f, ok_2n_f, ok_sz_f, dr_f] = run_case(false);
-    auto [ok_r02_r, ok_2n_r, ok_sz_r, dr_r] = run_case(true);
-    const bool ok = ok_r02_f && ok_2n_f && ok_sz_f && ok_r02_r && ok_2n_r && ok_sz_r && (dr_f == 2) && (dr_r == 2);
-    std::cout << "[test_iter_trio_filter_and_2n_bridge] r02=" << ok_r02_f << "/" << ok_r02_r
-              << " keep2n=" << ok_2n_f << "/" << ok_2n_r << " drop=" << dr_f << "/" << dr_r
-              << (ok ? " -> PASS" : " -> FAIL") << "\n";
-    return ok;
-}
-
 // Permanent test: estimate_depth_model() excludes high-mocc repeat paralogs from ph_d/ph_c/ph_bp
 // so collapsed repeat PSVs do not falsely trip pm.has_het or distort est_1n_compat on homozygous/haploid
 // genomes, while genuine 1n phased diploid unitigs still set pm.has_het=true and est_1n_compat=1n.
@@ -736,7 +587,7 @@ static bool test_no_mocc_has_het() {
     ovl.ok = true;
     ovl.idx_med_occ = 30.0;
     ovl.is_contained.assign(3, 0u);
-    ovl.is_chimeric.assign(3, 0u);
+   
     ovl.tot_depth = {30.0f, 30.0f, 90.0f};
     ovl.compat_depth = {30.0f, 30.0f, 15.0f};
     ovl.hap_depth = {30.0f, 30.0f, 15.0f};
@@ -773,32 +624,47 @@ static bool test_no_mocc_has_het() {
     return ok;
 }
 
-// A contig needs a second read that confirms it. A lone read is dropped and accounted for; the same read with one more
-// read inside it is a contig, and so is a short piece of the other haplotype that differs by a single base in a thousand.
-static bool test_contig_needs_a_second_read() {
+// A contig is a consensus: at least half of it is shown by three reads. What fewer show is dropped, whatever its length, and counted.
+static bool test_a_contig_is_shown_by_three_reads() {
     auto rnd_seq = [](size_t len, uint64_t seed) {
         std::mt19937_64 g(seed);
         std::string s(len, 'A');
         for (char& c : s) c = "ACGT"[g() & 3u];
         return s;
     };
-    auto run_case = [&](const std::vector<std::string>& seqs, const std::vector<int>& parent) {
-        const std::string p2b = test_tmp_dir() + "/second_read.2bit";
+    // Reads that overlap by a quarter in a row; so many reads that agree with it lie over each.
+    auto run_case = [&](const std::vector<std::vector<float>>& rows, bool turned) {
+        const std::string p2b = test_tmp_dir() + "/three_reads.2bit";
+        std::vector<std::string> seqs;
+        std::vector<float> depth;
+        std::vector<std::pair<uint32_t, uint32_t>> next;
+        for (size_t r = 0; r < rows.size(); ++r) {
+            const std::string whole = rnd_seq(15000 * rows[r].size() + 5000, 6101 + r);
+            for (size_t k = 0; k < rows[r].size(); ++k) {
+                if (k > 0) next.push_back({(uint32_t)seqs.size() - 1u, (uint32_t)seqs.size()});
+                seqs.push_back(whole.substr(15000 * k, 20000));
+                if (turned) seqs.back() = carina::revcomp(seqs.back());
+                depth.push_back(rows[r][k]);
+            }
+        }
         carina_ext::PackedReadStore st;
         build_store(p2b, seqs, st);
         const size_t N = seqs.size();
         carina::v10::OvlGraph ov;
         ov.ok = true;
         ov.n_reads = (uint32_t)N;
-        ov.is_contained.assign(N, 0u); ov.is_chimeric.assign(N, 0u); ov.cont_parent.assign(N, {}); ov.k_loc.assign(N, 1u);
-        ov.med_kmer_occ.assign(N, 20.0f); ov.tot_depth.assign(N, 16.0f); ov.hap_depth.assign(N, 16.0f); ov.compat_depth.assign(N, 16.0f);
+        ov.is_contained.assign(N, 0u); ov.cont_parent.assign(N, {}); ov.k_loc.assign(N, 1u);
+        ov.med_kmer_occ.assign(N, 20.0f); ov.tot_depth = ov.hap_depth = ov.compat_depth = depth;
         ov.idx_med_occ = 20.0;
-        for (size_t i = 0; i < N; ++i) {
-            if (parent[i] < 0) continue;
-            ov.is_contained[i] = 1u;
-            ov.cont_parent[i].parent = (uint32_t)parent[i];
-            ov.cont_parent[i].p_end = st.meta[i].rle_len;
-            ov.containers.push_back({(uint32_t)i, (uint32_t)parent[i]});
+        for (auto [a, b] : next) {
+            if (turned) std::swap(a, b);
+            const std::string &x = seqs[a], &y = seqs[b];
+            carina::v10::OvlEdge e{};
+            e.u = a; e.v = b;
+            e.u_beg = (int32_t)carina::rle_encode(x.substr(0, 15000)).bases.size(); e.u_end = (int32_t)st.meta[a].rle_len;
+            e.v_beg = 0; e.v_end = (int32_t)carina::rle_encode(y.substr(0, 5000)).bases.size();
+            e.flags = 2u;
+            ov.dovetails.push_back(e);
         }
         carina_ext::TrioYakFilter tf;
         carina::v10::AssemblyOutput out;
@@ -807,303 +673,25 @@ static bool test_contig_needs_a_second_read() {
         eng.emit_final_assembly(out);
         st.close_mapping();
         std::remove(p2b.c_str());
-        return out;
+        std::vector<size_t> len;
+        for (const auto& c : out.all_contigs) len.push_back(c.seq.size());
+        return std::make_pair(len, out.n_dropped_bp);
     };
-    const std::string big = rnd_seq(60000, 6101), lone = rnd_seq(15000, 6103);
-    const auto a = run_case({lone, big, big.substr(0, 9000)}, {-1, -1, 1});
-    const auto ar = run_case({carina::revcomp_keep_n(lone), carina::revcomp_keep_n(big), carina::revcomp_keep_n(big.substr(51000))}, {-1, -1, 1});
-    const bool ok_lone = a.all_contigs.size() == 1 && a.n_dropped_bp == 15000 && ar.all_contigs.size() == 1 && ar.n_dropped_bp == 15000;
-    const auto b = run_case({lone, big, lone.substr(0, 9000), big.substr(0, 9000)}, {-1, -1, 0, 1});
-    const bool ok_two = b.all_contigs.size() == 2 && b.n_dropped_bp == 0;
-    std::mt19937_64 g(5);
-    std::string h2 = big;
-    for (char& c : h2) if ((g() % 1000000ULL) < 1330ULL) c = "ACGT"[g() & 3u];
-    const std::string frag = h2.substr(20000, 15000);
-    const auto d = run_case({big, frag, big.substr(0, 9000), frag.substr(0, 9000)}, {-1, -1, 0, 1});
-    const bool ok_het = d.all_contigs.size() == 2 && d.n_dropped_bp == 0;
-    const bool ok = ok_lone && ok_two && ok_het;
-    std::cout << "[contig_needs_a_second_read] lone=" << ok_lone << " two=" << ok_two << " het=" << ok_het << (ok ? " -> PASS" : " -> FAIL") << "\n";
-    return ok;
-}
-
-// Permanent test: mirror-symmetric phase-bounded [first_h .. last_h] uh stamping in
-// filter_trio_dovetails_iterative():
-//   (a) a 0/0 unphased terminal desert tail (r3) compacted onto a PAT unitig (r0->r1->r2->r3)
-//       must NOT receive uh=1 and must keep its dovetail to MAT read r4 (FAILS without [lo..hi] trim!);
-//   (b) a 0/0 interior read (r1) sandwiched between PAT reads r0 and r2 STILL receives uh=1
-//       and drops its spurious cross-phase dovetail to MAT read r4;
-//   (c) exact mirror symmetry when all reads & dovetails are reverse-complemented.
-static bool test_phase_bounded_uh_span() {
-    auto run_case = [&](bool do_rc) -> std::pair<bool, bool> {
-        std::mt19937_64 rng(20261222ULL);
-        const char* bases = "ACGT";
-        auto rseq = [&](size_t L) {
-            std::string s(L, 'A');
-            for (size_t i = 0; i < L; ++i) s[i] = bases[rng() & 3u];
-            return s;
-        };
-        // Build 4-read linear PAT chain r0->r1->r2->r3 (each 4000 bp, 1500 bp overlap):
-        //   r0 (0..4000): PAT hap-mers in [100..900]
-        //   r1 (2500..6500): 0/0 interior read sandwiched between r0 and r2!
-        //   r2 (5000..9000): PAT hap-mers in [6800..7600]
-        //   r3 (7500..11500): 0/0 terminal desert tail (0 hap-mers!)
-        //   r4 (10000..14000): MAT read overlapping r3 by 1500 bp (MAT hap-mers in [12000..13000]) -> MUST BE KEPT!
-        //   r5: MAT read with spurious 1500 bp cross-phase dovetail to interior r1 -> MUST BE DROPPED!
-        // Realistic Y-junction + interior cross-phase spur:
-        //   PAT chain: r0 (PAT) -> r1 (0/0 interior) -> r2 (PAT) -> r3 (0/0 terminal desert tail)
-        //   r3 branches into r4..r6 (MAT arm) AND r7..r9 (PAT arm) so r3 stays the terminal node of unitig {r0..r3}!
-        //   Interior r1 also has a spurious cross-phase edge to r5 (MAT arm r5->r6) that MUST be dropped,
-        //   while terminal 0/0 desert tail r3 MUST keep its dovetail to MAT arm r4!
-        //   Each branch has >= 3 reads so nothing is pruned as a tip!
-        const std::string chr = rseq(20000);
-        const std::string m_arm = rseq(15000);
-        const std::string p_arm = rseq(15000);
-        std::vector<std::string> seqs = {
-            chr.substr(0, 4000),      // r0 (PAT)
-            chr.substr(2500, 4000),   // r1 (0/0 interior between r0 and r2)
-            chr.substr(5000, 4000),   // r2 (PAT)
-            chr.substr(7500, 4000),   // r3 (0/0 terminal desert tail)
-            m_arm.substr(0, 4000),    // r4 (MAT connected to r3)
-            m_arm.substr(2500, 4000), // r5 (MAT spuriously connected to r1)
-            m_arm.substr(5000, 4000), // r6 (MAT continuation -> r4->r5->r6 is non-tip!)
-            p_arm.substr(0, 4000),    // r7 (PAT connected to r3)
-            p_arm.substr(2500, 4000), // r8 (PAT continuation)
-            p_arm.substr(5000, 4000), // r9 (PAT continuation -> r7->r8->r9 is non-tip!)
-        };
-        std::vector<std::string> orig_seqs = seqs;
-        if (do_rc) {
-            for (auto& s : seqs) s = carina::revcomp_keep_n(s);
+    bool ok = true;
+    auto expect = [&](const char* what, const std::vector<std::vector<float>>& rows, const std::vector<size_t>& contigs, uint64_t dropped) {
+        for (const bool turned : {false, true}) {
+            const auto [len, gone] = run_case(rows, turned);
+            const bool fine = len == contigs && gone == dropped;
+            if (!fine) { std::cout << "  " << what << (turned ? " (turned)" : "") << ": contigs"; for (size_t n : len) std::cout << " " << n; std::cout << ", dropped " << gone << "\n"; }
+            ok &= fine;
         }
-
-        carina_ext::TrioYakFilter tf;
-        tf.k = 15;
-        tf.k_mask = (1ULL << (2 * tf.k)) - 1ULL;
-        tf.fbuckets.assign(carina_ext::TrioYakFilter::FAST_BKTS, {});
-        tf.active = true;
-        auto add_kmer = [&](const std::string& km, uint64_t hap_bit) {
-            uint64_t xf = 0, xr = 0;
-            const int sh = (tf.k - 1) * 2;
-            for (int j = 0; j < tf.k; ++j) {
-                uint64_t b = (uint64_t)carina::base2code(km[j]);
-                xf = ((xf << 2) | b) & tf.k_mask;
-                xr = (xr >> 2) | ((3ULL ^ b) << sh);
-            }
-            uint64_t y = (xf < xr) ? xf : xr;
-            uint64_t x = carina_ext::TrioYakFilter::yak_hash64(y, tf.k_mask);
-            tf.fbuckets[(size_t)(x & carina_ext::TrioYakFilter::FAST_MASK)].push_back(
-                ((x >> carina_ext::TrioYakFilter::FAST_BITS) << 1) | hap_bit);
-        };
-        // Plant PAT (bit 0) strictly in r0 [100..900], r2 [6800..7400] (NOT in r1 or r3!), and r7..r9
-        for (size_t p = 100; p + 15 <= 900; p += 1) add_kmer(chr.substr(p, 15), 0ULL);
-        for (size_t p = 6800; p + 15 <= 7400; p += 1) add_kmer(chr.substr(p, 15), 0ULL);
-        for (size_t p = 100; p + 15 <= 900; p += 1) add_kmer(orig_seqs[7].substr(p, 15), 0ULL);
-        for (size_t p = 100; p + 15 <= 900; p += 1) add_kmer(orig_seqs[9].substr(p, 15), 0ULL);
-        // Plant MAT (bit 1) strictly in r4..r6
-        for (size_t p = 100; p + 15 <= 900; p += 1) add_kmer(orig_seqs[4].substr(p, 15), 1ULL);
-        for (size_t p = 100; p + 15 <= 900; p += 1) add_kmer(orig_seqs[5].substr(p, 15), 1ULL);
-        for (size_t p = 100; p + 15 <= 900; p += 1) add_kmer(orig_seqs[6].substr(p, 15), 1ULL);
-        for (auto& bv : tf.fbuckets) {
-            std::sort(bv.begin(), bv.end());
-            bv.erase(std::unique(bv.begin(), bv.end()), bv.end());
-        }
-
-        std::string tmp_p = test_tmp_dir() + std::string(do_rc ? "/uh_span_rc.2bit" : "/uh_span_fw.2bit");
-        carina_ext::PackedReadStore st;
-        if (!st.open_for_write(tmp_p, true)) return {false, false};
-        std::vector<bool> flipped(seqs.size(), false);
-        for (size_t i = 0; i < seqs.size(); ++i) {
-            std::string cs = seqs[i], rcs = carina::revcomp_keep_n(seqs[i]);
-            bool fl = (rcs < cs);
-            if (fl) cs = std::move(rcs);
-            flipped[i] = fl;
-            st.append_seq(cs, 30.0f, 0u, fl, carina_ext::fast_hash_seq128(cs), 0u);
-        }
-        if (!st.finalize_and_mmap(false)) return {false, false};
-
-        carina::v10::OvlGraph ovl;
-        ovl.n_reads = (uint32_t)seqs.size();
-        ovl.is_contained.assign(seqs.size(), 0u);
-        ovl.is_chimeric.assign(seqs.size(), 0u);
-        ovl.tot_depth.assign(seqs.size(), 15.0f);
-        ovl.compat_depth.assign(seqs.size(), 15.0f);
-        ovl.hap_depth.assign(seqs.size(), 15.0f);
-        ovl.k_loc.assign(seqs.size(), 2u);
-        ovl.med_kmer_occ.assign(seqs.size(), 30.0f);
-
-        auto mk_e = [&](uint32_t u, uint32_t v, int32_t ov) {
-            // Canonicalize directed edge u(+) -> v(+) under flipped[u], flipped[v]
-            bool fu = flipped[u] ^ do_rc;
-            bool fv = flipped[v] ^ do_rc;
-            int32_t lu = (int32_t)st.meta[u].rle_len;
-            int32_t lv = (int32_t)st.meta[v].rle_len;
-            // For do_rc: original chain r0->r1->r2->r3->r4 is reversed on rc reads (r4->r3->r2->r1->r0),
-            // which is equivalent to u(-)->v(-) on do_rc! Using fu = flipped[u] ^ do_rc handles both!
-            carina::v10::OvlEdge e{};
-            e.u = u; e.v = v;
-            bool rc_rel = (fu != fv);
-            bool u_suf = !fu;
-            e.flags = (rc_rel ? 1u : 0u) | (u_suf ? 2u : 0u);
-            if (u_suf) { e.u_beg = lu - ov; e.u_end = lu; } else { e.u_beg = 0; e.u_end = ov; }
-            if (u_suf) { e.v_beg = 0; e.v_end = ov; } else { e.v_beg = lv - ov; e.v_end = lv; }
-            e.n_diff = 0;
-            ovl.dovetails.push_back(e);
-        };
-        // Exact collinear overlaps for Myers TR on r1->r2->r3->r4 (each rle_len ~ 3000):
-        //   r1->r2 (shift 400), r2->r3 (shift 400), r3->r4 (shift 400) => r1->r4 has shift 1200 (exact transitive!)
-        auto ov_sh = [&](uint32_t u, int32_t sh) { return (int32_t)st.meta[u].rle_len - sh; };
-        mk_e(0, 1, ov_sh(0, 400));
-        mk_e(1, 2, ov_sh(1, 400));
-        mk_e(2, 3, ov_sh(2, 400));
-        mk_e(3, 4, ov_sh(3, 400)); // tail r3 (0/0) <-> r4 (MAT): MUST BE KEPT!
-        mk_e(3, 7, ov_sh(3, 500)); // tail r3 (0/0) <-> r7 (PAT): makes r3 a Y-branch end of {r0..r3}!
-        mk_e(4, 5, ov_sh(4, 400));
-        mk_e(5, 6, ov_sh(5, 400));
-        mk_e(7, 8, ov_sh(7, 400));
-        mk_e(8, 9, ov_sh(8, 400));
-        mk_e(1, 3, ov_sh(1, 800));  // 2-hop transitive via r1->r2->r3
-        mk_e(1, 4, ov_sh(1, 1200)); // 2-hop transitive via r1->r3->r4 from interior 0/0 r1 to MAT r4: MUST BE DROPPED!
-
-        carina::v10::filter_trio_dovetails_iterative(st, ovl, tf, 1);
-        bool has_34 = false, has_14 = false;
-        for (const auto& e : ovl.dovetails) {
-            uint32_t a = std::min(e.u, e.v), b = std::max(e.u, e.v);
-            if (a == 3 && b == 4) has_34 = true;
-            if (a == 1 && b == 4) has_14 = true;
-        }
-        st.close_mapping();
-        std::remove(tmp_p.c_str());
-        return {has_34, !has_14};
     };
-    auto [k34_f, d15_f] = run_case(false);
-    auto [k34_r, d15_r] = run_case(true);
-    const bool ok = k34_f && d15_f && k34_r && d15_r;
-    std::cout << "[test_phase_bounded_uh_span] keep34=" << k34_f << "/" << k34_r
-              << " drop14=" << d15_f << "/" << d15_r << " -> " << (ok ? "PASS" : "FAIL") << "\n";
-    return ok;
-}
-
-// Permanent test: chimera split across an internal 0/0 homozygous desert (PAT -> 0/0 -> 0/0 -> MAT).
-// Verifies that outer-only trimming preserves the inner cut boundary cp.cut so the junction dovetail
-// between the PAT and MAT halves is ALWAYS dropped (FAILS if inner cut boundary is trimmed!),
-// while still leaving outer 0/0 desert tails un-stamped, and is strictly invariant to RC and read shuffle.
-static bool test_chimera_desert_cut_splits() {
-    auto run_case = [&](bool do_rc, bool do_shuf) -> bool {
-        std::mt19937_64 rng(20261223ULL);
-        const char* bases = "ACGT";
-        auto rseq = [&](size_t L) {
-            std::string s(L, 'A');
-            for (size_t i = 0; i < L; ++i) s[i] = bases[rng() & 3u];
-            return s;
-        };
-        // 8-read linear chain:
-        //   r0 (0/0 outer left tail) -> r1 (PAT) -> r2 (PAT) -> r3 (0/0 inner desert)
-        //   -> r4 (0/0 inner desert) -> r5 (MAT) -> r6 (MAT) -> r7 (0/0 outer right tail)
-        // Plus branches on r0 and r7 so r0..r7 stays an unpruned unitig with 0/0 outer tails:
-        //   r0 connects left to MAT branch r8..r10 (MUST BE KEPT since r0 is outer 0/0 tail!)
-        //   and PAT branch r11..r13 (keeps r0 as a branch endpoint).
-        // Give each branch >= 4 reads with ov=1000 (step=3000 -> 13 kb >> 2*4kb tip threshold) so 0 tips are pruned!
-        const int N = 16;
-        std::vector<std::string> orig(N);
-        for (int i = 0; i < N; ++i) orig[i] = rseq(4000);
-        std::vector<int> perm(N);
-        std::iota(perm.begin(), perm.end(), 0);
-        if (do_shuf) {
-            std::mt19937_64 prng(777ULL);
-            std::shuffle(perm.begin(), perm.end(), prng);
-        }
-        std::vector<int> inv(N);
-        for (int i = 0; i < N; ++i) inv[perm[i]] = i;
-
-        carina_ext::TrioYakFilter tf;
-        tf.k = 15;
-        tf.k_mask = (1ULL << (2 * tf.k)) - 1ULL;
-        tf.fbuckets.assign(carina_ext::TrioYakFilter::FAST_BKTS, {});
-        tf.active = true;
-        auto add_kmer = [&](const std::string& km, uint64_t hap_bit) {
-            uint64_t xf = 0, xr = 0;
-            const int sh = (tf.k - 1) * 2;
-            for (int j = 0; j < tf.k; ++j) {
-                uint64_t b = (uint64_t)carina::base2code(km[j]);
-                xf = ((xf << 2) | b) & tf.k_mask;
-                xr = (xr >> 2) | ((3ULL ^ b) << sh);
-            }
-            uint64_t y = (xf < xr) ? xf : xr;
-            uint64_t x = carina_ext::TrioYakFilter::yak_hash64(y, tf.k_mask);
-            tf.fbuckets[(size_t)(x & carina_ext::TrioYakFilter::FAST_MASK)].push_back(
-                ((x >> carina_ext::TrioYakFilter::FAST_BITS) << 1) | hap_bit);
-        };
-        // PAT (bit 0) on r1, r2, r11, r12, r13; MAT (bit 1) on r5, r6, r8, r9, r10;
-        // r0 (outer left), r3 & r4 (inner desert!), r7 (outer right) stay 0/0!
-        for (int r : {1, 2, 12, 13, 14, 15}) for (size_t p = 1500; p + 15 <= 2500; p += 1) add_kmer(orig[r].substr(p, 15), 0ULL);
-        for (int r : {5, 6, 8, 9, 10, 11})   for (size_t p = 1500; p + 15 <= 2500; p += 1) add_kmer(orig[r].substr(p, 15), 1ULL);
-        for (auto& bv : tf.fbuckets) {
-            std::sort(bv.begin(), bv.end());
-            bv.erase(std::unique(bv.begin(), bv.end()), bv.end());
-        }
-
-        std::string tmp_p = test_tmp_dir() + std::string("/chim_cut_") + (do_rc ? "rc_" : "fw_") + (do_shuf ? "sh.2bit" : "as.2bit");
-        carina_ext::PackedReadStore st;
-        if (!st.open_for_write(tmp_p, true)) return false;
-        for (int i = 0; i < N; ++i) {
-            std::string s = do_rc ? carina::revcomp_keep_n(orig[perm[i]]) : orig[perm[i]];
-            st.append_seq(s, 30.0f, 0u, do_rc, carina_ext::fast_hash_seq128(s), 0u);
-        }
-        if (!st.finalize_and_mmap(false)) return false;
-
-        carina::v10::OvlGraph ovl;
-        ovl.n_reads = (uint32_t)N;
-        ovl.is_contained.assign(N, 0u);
-        ovl.is_chimeric.assign(N, 0u);
-        ovl.tot_depth.assign(N, 15.0f);
-        ovl.compat_depth.assign(N, 15.0f);
-        ovl.hap_depth.assign(N, 15.0f);
-        ovl.k_loc.assign(N, 2u);
-        ovl.med_kmer_occ.assign(N, 30.0f);
-
-        auto mk_e = [&](int ou, int ov_id) {
-            uint32_t u = (uint32_t)(do_rc ? inv[ov_id] : inv[ou]);
-            uint32_t v = (uint32_t)(do_rc ? inv[ou] : inv[ov_id]);
-            int32_t lu = (int32_t)st.meta[u].rle_len;
-            int32_t ov = 1000;
-            carina::v10::OvlEdge e{};
-            e.u = u; e.v = v;
-            e.u_beg = lu - ov; e.u_end = lu;
-            e.v_beg = 0; e.v_end = ov;
-            e.flags = 2u; // u_suffix=1, rc=0 -> u+ -> v+
-            e.score = (float)ov;
-            ovl.dovetails.push_back(e);
-        };
-        // Main chimeric chain r0 -> r1 -> r2 -> r3(0/0) -> r4(0/0) -> r5 -> r6 -> r7
-        for (int i = 0; i < 7; ++i) mk_e(i, i + 1);
-        // Left branches into outer 0/0 tail r0: r8->r9->r10->r11->r0 (MAT, 13kb) and r12->r13->r14->r15->r0 (PAT, 13kb)
-        mk_e(8, 9); mk_e(9, 10); mk_e(10, 11); mk_e(11, 0);
-        mk_e(12, 13); mk_e(13, 14); mk_e(14, 15); mk_e(15, 0);
-
-        const size_t dropped = carina::v10::filter_trio_dovetails_iterative(st, ovl, tf, 1);
-        auto has_edge = [&](int a_orig, int b_orig) {
-            uint32_t ua = (uint32_t)inv[a_orig], ub = (uint32_t)inv[b_orig];
-            uint32_t lo = std::min(ua, ub), hi = std::max(ua, ub);
-            for (const auto& e : ovl.dovetails) {
-                if (std::min(e.u, e.v) == lo && std::max(e.u, e.v) == hi) return true;
-            }
-            return false;
-        };
-        // Exact desert junction (r2->r3, r3->r4, or r4->r5) MUST be severed so PAT and MAT split!
-        const bool chain_severed = (!has_edge(2, 3) || !has_edge(3, 4) || !has_edge(4, 5));
-        // Outer 0/0 tail r0 MUST keep its edge to MAT arm r11 (outer-only trim preserved!)
-        const bool outer_kept = has_edge(11, 0);
-        // Pure PAT/MAT internal edges r1->r2 and r5->r6 stay intact!
-        const bool halves_intact = has_edge(1, 2) && has_edge(5, 6);
-        st.close_mapping();
-        std::remove(tmp_p.c_str());
-        return (dropped >= 1 && chain_severed && outer_kept && halves_intact);
-    };
-    const bool ok_fw = run_case(false, false);
-    const bool ok_rc = run_case(true, false);
-    const bool ok_sh = run_case(false, true);
-    const bool ok = ok_fw && ok_rc && ok_sh;
-    std::cout << "[test_chimera_desert_cut_splits] fw=" << ok_fw << " rc=" << ok_rc << " shuf=" << ok_sh
-              << " -> " << (ok ? "PASS" : "FAIL") << "\n";
+    expect("one read, and one with another inside", {{1.0f}, {2.0f}, {16.0f}}, {20000}, 40000);
+    expect("three reads", {{3.0f}, {16.0f}}, {20000, 20000}, 0);
+    expect("a chain of single reads", {{1.5f, 1.8f, 1.5f}, {16.0f}}, {20000}, 50000);
+    expect("a thin place between others", {{16.0f, 1.0f, 16.0f}}, {50000}, 0);
+    expect("more of it thin than not", {{3.0f, 2.0f, 2.0f, 1.0f}}, {}, 65000);
+    std::cout << "[test_a_contig_is_shown_by_three_reads] -> " << (ok ? "PASS" : "FAIL") << "\n";
     return ok;
 }
 
@@ -1125,7 +713,7 @@ static bool test_allele_outweighs_short_repeats() {
     carina_ext::PackedReadStore st;
     if (!build_store(test_tmp_dir() + "/tmp_allele.2bit", with_second_reads(seqs), st)) return false;
     carina::v10::OvlGraph ovl;
-    ovl.n_reads = (uint32_t)n; ovl.is_contained.assign((size_t)n, 0); ovl.is_chimeric.assign((size_t)n, 0); ovl.cont_parent.assign((size_t)n, {});
+    ovl.n_reads = (uint32_t)n; ovl.is_contained.assign((size_t)n, 0); ovl.cont_parent.assign((size_t)n, {});
     mark_second_reads(ovl, st);
     carina_ext::TrioYakFilter none;
     carina::v10::detail::StringGraphEngine eng(st, ovl, none, 1);
@@ -1167,7 +755,7 @@ struct HandMade {
         if (!build_store(path, seqs, st)) std::abort();
         const size_t N = (size_t)n;
         ovl.n_reads = (uint32_t)n;
-        ovl.is_contained.assign(N, 0); ovl.is_chimeric.assign(N, 0); ovl.cont_parent.assign(N, {}); ovl.k_loc.assign(N, 2);
+        ovl.is_contained.assign(N, 0); ovl.cont_parent.assign(N, {}); ovl.k_loc.assign(N, 2);
         ovl.hap_depth.assign(N, 16.f); ovl.tot_depth.assign(N, 32.f); ovl.compat_depth.assign(N, 16.f); ovl.med_kmer_occ.assign(N, 32.f);
         ovl.idx_med_occ = 32.0;
         trio.active = parents;
@@ -1199,11 +787,11 @@ struct HandMade {
         U.mean_compat = 16.f * (float)x;
         U.copy_class = x == 2 ? carina::v10::CopyClass::TWO_N : carina::v10::CopyClass::REPEAT;
     }
-    // Parental k-mers of a unitig, counted on its reads or on its spelled sequence.
-    void parents(int u, int n1, int n2, bool on_sequence = false) {
+    // Parental k-mers of a unitig, counted on its reads, of which there are so many, or on its spelled sequence.
+    void parents(int u, int n1, int n2, bool on_sequence = false, int reads = 1) {
         auto& U = eng->unitigs[(size_t)u];
+        U.onodes.assign((size_t)reads, 2 * u);
         U.pre_trio1 = n1; U.pre_trio2 = n2;
-        U.read_trio1 = n1 > n2; U.read_trio2 = n2 > n1;
         eng->nc_trio1[(size_t)u] = n1; eng->nc_trio2[(size_t)u] = n2;
         if (on_sequence) { U.seq_trio1 = n1; U.seq_trio2 = n2; U.has_seq_trio = true; eng->use_seq_trio = true; }
         eng->refresh_copy_and_trio(u);
@@ -1211,20 +799,23 @@ struct HandMade {
     int settle() { carina::v10::AssemblyOutput out; eng->settle_all_junctions(out); return (int)out.n_junctions_settled; }
 };
 
-// A deeply covered unitig that belongs to one parent is never written into the haplotype of the other one.
+// A deeply covered unitig that belongs to one parent is never written into the haplotype of the other one. Of one with few reads those of
+// the other parent may have been missed.
 static bool test_one_parents_unitig_stays_in_its_haplotype() {
     double conflict = 0.0;
-    auto settled = [&](bool on_sequence, int n1, int n2) {
+    auto settled = [&](bool on_sequence, int n1, int n2, int reads = 30) {
         HandMade g("one_parent", 3, true); // H -> {paternal, maternal}
         g.copies(0, 2);
-        g.parents(0, n1, n2, on_sequence); g.parents(1, 200, 0, on_sequence); g.parents(2, 0, 200, on_sequence);
+        g.parents(0, n1, n2, on_sequence, reads); g.parents(1, 200, 0, on_sequence); g.parents(2, 0, 200, on_sequence);
         g.eng->add_u_edge(0, 2, 1500); g.eng->add_u_edge(0, 4, 1500);
         conflict = g.eng->parent_conflict(0, 2);
         return g.settle();
     };
     const int read = settled(false, 400, 0), seq = settled(true, 400, 0), shared = settled(true, 0, 0), fewer = settled(true, 40, 0);
-    const bool ok = read == 0 && seq == 0 && shared == 1 && fewer == 0 && conflict > 9.0 && conflict < 34.0; // stronger than one join, weaker than a walk through it
-    std::cout << "[one_parents_unitig_stays_in_its_haplotype] by reads " << read << ", by sequence " << seq << ", unmarked " << shared << ", fewer marks (" << conflict << " nats) " << fewer << (ok ? " -> PASS" : " -> FAIL") << "\n";
+    const double strong = conflict;
+    const int few_reads = settled(true, 400, 0, 3);
+    const bool ok = read == 0 && seq == 0 && shared == 1 && fewer == 0 && strong > 9.0 && strong < 34.0 && few_reads == 1 && conflict < 3.0; // stronger than one join, weaker than a walk through it
+    std::cout << "[one_parents_unitig_stays_in_its_haplotype] by reads " << read << ", by sequence " << seq << ", unmarked " << shared << ", fewer marks (" << strong << " nats) " << fewer << ", few reads (" << conflict << " nats) " << few_reads << (ok ? " -> PASS" : " -> FAIL") << "\n";
     return ok;
 }
 
@@ -1590,7 +1181,7 @@ static bool test_hic_global_phasing_and_null() {
         carina::v10::OvlGraph ovl;
         ovl.n_reads = (uint32_t)NR;
         ovl.is_contained.assign((size_t)NR, 0u);
-        ovl.is_chimeric.assign((size_t)NR, 0u);
+       
         ovl.cont_parent.assign((size_t)NR, {});
         ovl.tot_depth.assign((size_t)NR, 40.0f);
         ovl.compat_depth.assign((size_t)NR, 20.0f);
@@ -1789,7 +1380,6 @@ static bool test_hic_global_phasing_and_null() {
         carina::v10::OvlGraph ovl;
         ovl.n_reads = (uint32_t)NR;
         ovl.is_contained.assign((size_t)NR, 0u);
-        ovl.is_chimeric.assign((size_t)NR, 0u);
         ovl.cont_parent.assign((size_t)NR, {});
         ovl.tot_depth.assign((size_t)NR, 40.0f);
         ovl.compat_depth.assign((size_t)NR, 20.0f);
@@ -1855,87 +1445,86 @@ static bool test_hic_global_phasing_and_null() {
         std::cerr << "  [Case8_H1_bridge_center] cis_a=" << cis_joined_a << " cis_b=" << cis_joined_b << " all=" << ao.all_contigs.size() << "\n";
     }
 
-    // Case 9: Direct Hi-C centring inside resolve_bipartite_z_motifs (second centring site).
+    // Case 9: Direct Hi-C centring on a physically consistent diploid crossing (depth matched to idx_med_occ).
     bool z_motif_center_ok = true;
     {
         carina_ext::PackedReadStore st;
-        auto mk_chain = [&](const std::string& base, int n_rds) {
+        auto mk_chain = [&](const std::string& base, int n_rds, size_t step) {
             std::vector<std::string> rds((size_t)n_rds);
-            for (int k = 0; k < n_rds; ++k) rds[(size_t)k] = base.substr((size_t)k * 5000u, 6000u);
+            for (int k = 0; k < n_rds; ++k) rds[(size_t)k] = base.substr((size_t)k * step, 6000u);
             return rds;
         };
-        std::string s_u = rseq(26000), s_z = mutate_snps(s_u, 80);
-        std::string s_w = rseq(26000), s_v = mutate_snps(s_w, 80);
-        std::string s_m = rseq(11000);
-        std::string s_e1 = rseq(26000), s_e2 = mutate_snps(s_e1, 80);
+        const int N_ARM = 20;
+        std::string s_u = rseq(18000), s_z = mutate_snps(s_u, 80);
+        std::string s_w = rseq(18000), s_v = mutate_snps(s_w, 80);
+        std::string s_m = rseq(12000);
+        std::string s_e1 = rseq(18000), s_e2 = mutate_snps(s_e1, 80);
         std::vector<std::string> all_r;
-        for (const auto& s : mk_chain(s_u, 5)) all_r.push_back(s);
-        for (const auto& s : mk_chain(s_z, 5)) all_r.push_back(s);
-        for (const auto& s : mk_chain(s_w, 5)) all_r.push_back(s);
-        for (const auto& s : mk_chain(s_v, 5)) all_r.push_back(s);
-        for (const auto& s : mk_chain(s_m, 2)) all_r.push_back(s);
-        for (const auto& s : mk_chain(s_e1, 5)) all_r.push_back(s);
-        for (const auto& s : mk_chain(s_e2, 5)) all_r.push_back(s);
+        const int u0 = 0; for (const auto& s : mk_chain(s_u, N_ARM, 600u)) all_r.push_back(s);
+        const int z0 = (int)all_r.size(); for (const auto& s : mk_chain(s_z, N_ARM, 600u)) all_r.push_back(s);
+        const int w0 = (int)all_r.size(); for (const auto& s : mk_chain(s_w, N_ARM, 600u)) all_r.push_back(s);
+        const int v0 = (int)all_r.size(); for (const auto& s : mk_chain(s_v, N_ARM, 600u)) all_r.push_back(s);
+        const int m0 = (int)all_r.size(); for (const auto& s : mk_chain(s_m, 20, 300u)) all_r.push_back(s);
+        const int e10 = (int)all_r.size(); for (const auto& s : mk_chain(s_e1, N_ARM, 600u)) all_r.push_back(s);
+        const int e20 = (int)all_r.size(); for (const auto& s : mk_chain(s_e2, N_ARM, 600u)) all_r.push_back(s);
         const int NR = (int)all_r.size();
         if (!build_store(td + "/hic_zmotif.2b", all_r, st)) return false;
         carina::v10::OvlGraph ovl;
         ovl.n_reads = (uint32_t)NR;
         ovl.is_contained.assign((size_t)NR, 0u);
-        ovl.is_chimeric.assign((size_t)NR, 0u);
         ovl.cont_parent.assign((size_t)NR, {});
-        ovl.tot_depth.assign((size_t)NR, 40.0f);
-        ovl.compat_depth.assign((size_t)NR, 20.0f);
-        ovl.hap_depth.assign((size_t)NR, 20.0f);
-        ovl.med_kmer_occ.assign((size_t)NR, 40.0f);
-        ovl.idx_med_occ = 40.0;
+        ovl.tot_depth.assign((size_t)NR, 14.0f);
+        ovl.compat_depth.assign((size_t)NR, 7.0f);
+        ovl.hap_depth.assign((size_t)NR, 7.0f);
+        ovl.med_kmer_occ.assign((size_t)NR, 14.0f);
+        ovl.idx_med_occ = 14.0;
         ovl.k_loc.assign((size_t)NR, 2u);
+        for (int r = m0; r < m0 + 20; ++r) { ovl.compat_depth[(size_t)r] = 14.0f; ovl.hap_depth[(size_t)r] = 14.0f; ovl.k_loc[(size_t)r] = 1u; }
         auto add_d = [&](int a, int b, int ov_div = 5) {
             int32_t la = (int32_t)st.meta[(size_t)a].rle_len, lb = (int32_t)st.meta[(size_t)b].rle_len;
             int32_t ov = std::min(la, lb) / ov_div;
             ::add_e(ovl, (uint32_t)a, (uint32_t)b, la - ov, la, 0, ov, 2u);
         };
-        for (int k = 0; k < 4; ++k) {
-            add_d(k, k + 1); add_d(5 + k, 6 + k); add_d(10 + k, 11 + k);
-            add_d(15 + k, 16 + k); add_d(22 + k, 23 + k); add_d(27 + k, 28 + k);
-        }
-        add_d(20, 21, 5);
-        add_d(4, 10, 4);
-        add_d(9, 15, 4);
-        add_d(4, 20, 6);
-        add_d(21, 15, 6);
-        for (int a = 0; a < 5; ++a) for (int b = 5; b < 10; ++b) ovl.repulsive_pairs.push_back({(uint32_t)a, (uint32_t)b, -50.0f});
-        for (int a = 22; a < 27; ++a) for (int b = 27; b < 32; ++b) ovl.repulsive_pairs.push_back({(uint32_t)a, (uint32_t)b, -50.0f});
-        // Populate j_graph repulsion of diagonal mid m against trans anchors z (5..9) and w (10..14)
-        // so chain_cis_raw(diag, u, v, z, w) = -j_graph(z,m) - j_graph(m,w) = +50 > 1e-3!
-        // Put repulsive_pairs on diagonal mid m (l_diag_raw = +6.0) and moderate Hi-C contacts
-        // so raw bridge_cis_delta = -6.25 (< l_diag_raw = +6.0) while centered = +19.0 (> l_diag_raw = +6.0)!
-        // Give m a weak self-repulsion against z/w so l_diag_raw = +6.0 and keep E1/E2 balanced so BP stays
-        // strictly unphased between (u,z) and (w,v) (trio_z == false, forcing line 2294 to decide!).
-        ovl.repulsive_pairs.push_back({9u, 20u, -3.0f});
-        ovl.repulsive_pairs.push_back({21u, 10u, -3.0f});
+        auto add_chain = [&](int base, int cnt) {
+            for (int k = 0; k + 1 < cnt; ++k) {
+                int32_t la = (int32_t)st.meta[(size_t)(base + k)].rle_len, lb = (int32_t)st.meta[(size_t)(base + k + 1)].rle_len;
+                int32_t ov = std::min(la, lb) * 4 / 5;
+                ::add_e(ovl, (uint32_t)(base + k), (uint32_t)(base + k + 1), la - ov, la, 0, ov, 2u);
+            }
+        };
+        add_chain(u0, N_ARM); add_chain(z0, N_ARM); add_chain(w0, N_ARM); add_chain(v0, N_ARM);
+        add_chain(m0, 20); add_chain(e10, N_ARM); add_chain(e20, N_ARM);
+        add_d(u0 + N_ARM - 1, m0, 5);
+        add_d(z0 + N_ARM - 1, m0, 5);
+        add_d(m0 + 19, w0, 5);
+        add_d(m0 + 19, v0, 5);
+        for (int a = u0; a < u0 + N_ARM; ++a) for (int b = z0; b < z0 + N_ARM; ++b) ovl.repulsive_pairs.push_back({(uint32_t)a, (uint32_t)b, -50.0f});
+        for (int a = w0; a < w0 + N_ARM; ++a) for (int b = v0; b < v0 + N_ARM; ++b) ovl.repulsive_pairs.push_back({(uint32_t)a, (uint32_t)b, -50.0f});
+        for (int a = e10; a < e10 + N_ARM; ++a) for (int b = e20; b < e20 + N_ARM; ++b) ovl.repulsive_pairs.push_back({(uint32_t)a, (uint32_t)b, -50.0f});
         carina::v10::PhaseHook hook = [&](const carina::v10::UnitigGraphView& view, carina::v10::PhaseEvidence& ev) {
             int32_t uu=-1, uz=-1, uw=-1, uv=-1, ue1=-1, ue2=-1;
             for (const auto& ur : view.unitigs) {
                 if (ur.read_ids.empty()) continue;
-                uint32_t r0 = ur.read_ids[0];
-                if (r0 <= 4) uu = ur.id; else if (r0 <= 9) uz = ur.id;
-                else if (r0 >= 10 && r0 <= 14) uw = ur.id; else if (r0 >= 15 && r0 <= 19) uv = ur.id;
-                else if (r0 >= 22 && r0 <= 26) ue1 = ur.id; else if (r0 >= 27 && r0 <= 31) ue2 = ur.id;
+                int r0 = (int)ur.read_ids[0];
+                if (r0 >= u0 && r0 < z0) uu = ur.id; else if (r0 >= z0 && r0 < w0) uz = ur.id;
+                else if (r0 >= w0 && r0 < v0) uw = ur.id; else if (r0 >= v0 && r0 < m0) uv = ur.id;
+                else if (r0 >= e10 && r0 < e20) ue1 = ur.id; else if (r0 >= e20 && r0 < NR) ue2 = ur.id;
             }
             if (uu >= 0 && uz >= 0 && uw >= 0 && uv >= 0 && ue1 >= 0 && ue2 >= 0) {
-                ev.hic_contacts.push_back({uu, uw, 16.0f, 16u});
-                ev.hic_contacts.push_back({uz, uv, 16.0f, 16u});
-                ev.hic_contacts.push_back({uu, uv, 36.0f, 36u});
-                ev.hic_contacts.push_back({uz, uw,  2.0f,  2u});
-                ev.hic_contacts.push_back({uu, ue1, 400.0f, 400u});
-                ev.hic_contacts.push_back({uu, ue2, 400.0f, 400u});
-                ev.hic_contacts.push_back({uz, ue1, 100.0f, 100u});
-                ev.hic_contacts.push_back({uz, ue2, 100.0f, 100u});
-                ev.hic_contacts.push_back({uw, ue1, 100.0f, 100u});
-                ev.hic_contacts.push_back({uw, ue2, 100.0f, 100u});
-                ev.hic_contacts.push_back({uv, ue1, 400.0f, 400u});
-                ev.hic_contacts.push_back({uv, ue2, 400.0f, 400u});
-                ev.n_hic_pairs_mapped = 2070u;
+                // Raw counts favour U-V (360+20=380 > 160+160=320), while E1/E2 marginal-centred cis favours U-W & Z-V!
+                ev.hic_contacts.push_back({uu, uw, 160.0f, 160u});
+                ev.hic_contacts.push_back({uz, uv, 160.0f, 160u});
+                ev.hic_contacts.push_back({uu, uv, 360.0f, 360u});
+                ev.hic_contacts.push_back({uz, uw,  20.0f,  20u});
+                ev.hic_contacts.push_back({uu, ue1, 4000.0f, 4000u});
+                ev.hic_contacts.push_back({uu, ue2, 4000.0f, 4000u});
+                ev.hic_contacts.push_back({uz, ue1, 1000.0f, 1000u});
+                ev.hic_contacts.push_back({uz, ue2, 1000.0f, 1000u});
+                ev.hic_contacts.push_back({uw, ue1, 1000.0f, 1000u});
+                ev.hic_contacts.push_back({uw, ue2, 1000.0f, 1000u});
+                ev.hic_contacts.push_back({uv, ue1, 4000.0f, 4000u});
+                ev.hic_contacts.push_back({uv, ue2, 4000.0f, 4000u});
+                ev.n_hic_pairs_mapped = 20700u;
             }
         };
         carina_ext::TrioYakFilter tf;
@@ -1944,8 +1533,8 @@ static bool test_hic_global_phasing_and_null() {
         for (const auto& lay : ao.all_layouts) {
             bool h0=false, h5=false, h10=false, h15=false;
             for (const auto& rp : lay.reads) {
-                if (rp.rid == 0u) h0 = true; else if (rp.rid == 5u) h5 = true;
-                else if (rp.rid == 10u) h10 = true; else if (rp.rid == 15u) h15 = true;
+                if ((int)rp.rid == u0) h0 = true; else if ((int)rp.rid == z0) h5 = true;
+                else if ((int)rp.rid == w0) h10 = true; else if ((int)rp.rid == v0) h15 = true;
             }
             if (h0 && h10 && !h15) cis_uw = true;
             if (h5 && h15 && !h10) cis_zv = true;
@@ -1953,7 +1542,6 @@ static bool test_hic_global_phasing_and_null() {
         z_motif_center_ok = (cis_uw && cis_zv && ao.all_contigs.size() <= 5u);
         std::cerr << "  [Case9_zmotif_center] cis_uw=" << cis_uw << " cis_zv=" << cis_zv << " all=" << ao.all_contigs.size() << "\n";
     }
-
 
     // Case 10: Exact Bernoulli 4th-cumulant null variance (+4*n*mu^2*(1-mu^2))
     // under small n (n=2) and large imbalance mu (~0.766): omitting +4*n*mu^2*(1-mu^2) shrinks the
@@ -2135,12 +1723,8 @@ int main(int argc, char** argv) {
     if (only == "all" || only == "weak_pool") ok &= test_unrooted_weak_pooled_tiebreak();
     if (only == "all" || only == "no2n") ok &= test_no_2n_demote_preserves_two_n_bridge();
     if (only == "all" || only == "no2n_em") ok &= test_no_2n_demote_1n_high_cov_phase_safe();
-    if (only == "all" || only == "changepoint") ok &= test_mirror_symmetric_changepoint();
-    if (only == "all" || only == "iter_trio") ok &= test_iter_trio_filter_and_2n_bridge();
     if (only == "all" || only == "no_mocc") ok &= test_no_mocc_has_het();
-    if (only == "all" || only == "second_read") ok &= test_contig_needs_a_second_read();
-    if (only == "all" || only == "uh_span") ok &= test_phase_bounded_uh_span();
-    if (only == "all" || only == "chimera_cut") ok &= test_chimera_desert_cut_splits();
+    if (only == "all" || only == "three_reads") ok &= test_a_contig_is_shown_by_three_reads();
     if (only == "all" || only == "allele") ok &= test_allele_outweighs_short_repeats();
     if (only == "all" || only == "one_parent") ok &= test_one_parents_unitig_stays_in_its_haplotype();
     if (only == "all" || only == "palindrome") ok &= test_palindrome_stays_open();

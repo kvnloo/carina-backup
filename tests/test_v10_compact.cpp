@@ -110,7 +110,7 @@ static void windows(std::mt19937_64& rng) {
     ReadSupport scalar;
     scalar.freeze(counts, 0, 1);
     for (int t : {1, 4})
-        check(count_read_kmers(store, store.total_raw_bases, 0.001, t).bits == scalar.bits, "all confirmed bits");
+        check(count_read_kmers({&store}, store.total_raw_bases, 0.001, t).bits == scalar.bits, "all confirmed bits");
     std::vector<uint32_t> subset;
     for (uint32_t k = 0; k < store.size(); k += 3) subset.push_back(k);
     for (size_t chunk : {1, 7, 64, 128, 256}) {
@@ -206,12 +206,45 @@ static void word_scan(std::mt19937_64& rng) {
     }
 }
 
+static void parent_markers() {
+    using Word = uint64_t;
+    std::mt19937_64 rng(109);
+    for (unsigned width = 1; width <= 64; ++width) {
+        const Word mask = ~Word(0) >> (64 - width);
+        for (size_t n : {0u, 1u, 2u, 7u, 8u, 9u, 31u, 32u, 33u, 255u, 256u, 257u, 2048u, 65537u}) {
+            std::vector<Word> v(n);
+            for (auto& x : v) x = rng() & mask;
+            if (n >= 4) { v[0] = 0; v[1] = 1; v[2] = v[3] = mask; }
+            std::sort(v.begin(), v.end());
+            carina_ext::ParentMarkers b;
+            b.assign(v);
+            check(b.entries() == v, "parent marker round trip");
+            const auto compare = [&](Word key) {
+                unsigned expected = 0;
+                auto it = std::lower_bound(v.begin(), v.end(), key << 1);
+                if (it != v.end() && (*it >> 1) == key) expected = 1 + unsigned(*it & 1);
+                check(b.parent(key) == expected, "parent marker lookup");
+            };
+            compare(0); compare(mask >> 1); compare(~Word(0));
+            for (auto x : v) {
+                compare(x >> 1); compare((x >> 1) + 1); compare((x >> 1) - 1);
+                compare((rng() & mask) >> 1); compare(rng());
+            }
+            if (n == 2048 && width == 47)
+                check(b.bytes() < n * sizeof(Word), "parent marker table is still full width");
+            b.assign({});
+            check(b.entries().empty() && !b.parent(0), "parent marker reset");
+        }
+    }
+}
+
 int main() {
     std::mt19937_64 rng(412);
     priorities(rng);
     confirmation(rng);
     postings(rng);
     windows(rng);
+    parent_markers();
     hit_groups(rng);
     word_scan(rng);
     std::cout << "Index storage tests passed\n";

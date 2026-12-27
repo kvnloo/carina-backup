@@ -1,8 +1,8 @@
 #pragma once
 
 #include "carina/common.hpp"
-#include "carina/em_regime.hpp"
 #include "carina/packed_runs.hpp"
+#include "carina/parent_markers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -66,7 +66,7 @@ struct ReadMeta {
     uint32_t rle_len = 0;
     float mean_q = 20.0f;
     uint8_t regime = 0;
-    uint8_t flags = 0;      // bit 0: flipped_canon, bit 1: is_chimeric, bit 2: is_contained
+    uint8_t flags = 0;      // bit 0: flipped_canon, bit 1: is_chimeric, bit 2: is_contained, bit 3: qualities follow the bases, bit 4: indexed
     uint8_t trio_hap = 0;   // 0 = ambig/none, 1 = hap1 (pat), 2 = hap2 (mat)
     uint8_t _pad = 0;
     carina::Hash128 h;
@@ -106,6 +106,20 @@ static inline uint32_t pack_dna_2bit(const std::string& seq, std::vector<uint8_t
         out_bytes[bi++] = v;
     }
     return rle_len;
+}
+
+// The sequencer states for every base how likely it is wrong. Kept is the decade of that probability: 0 above 1/10, ..., 3
+// below 1/1000. What a class is worth is learned from the reads (site_law.hpp).
+constexpr uint8_t kBestQuality = 3u;
+static inline uint8_t quality_class(char phred33) { return (uint8_t)std::clamp(((int)(unsigned char)phred33 - 33) / 10, 0, (int)kBestQuality); }
+
+// Appends the classes of the runs of a read to its packed bases, unless all are of the best class. Returns whether it did.
+static inline bool pack_quality(const std::vector<uint8_t>& classes, std::vector<uint8_t>& out_bytes) {
+    if (std::all_of(classes.begin(), classes.end(), [](uint8_t c) { return c == kBestQuality; })) return false;
+    const size_t start = out_bytes.size();
+    out_bytes.resize(start + (classes.size() + 3) / 4, 0u);
+    for (size_t i = 0; i < classes.size(); ++i) out_bytes[start + i / 4] |= (uint8_t)((classes[i] & 3u) << (2 * (i % 4)));
+    return true;
 }
 
 class PackedReadStore {
@@ -158,27 +172,23 @@ public:
 
     uint32_t append_packed(const uint8_t* packed_bytes, size_t nbytes,
                            uint32_t len, uint32_t rle_len, float mean_q, uint8_t regime,
-                           bool flipped_canon, const carina::Hash128& h, uint8_t trio_hap = 0) {
-        if (nbytes > 0) {
-            if (std::fwrite(packed_bytes, 1, nbytes, wfp_) != nbytes) {
-                throw std::runtime_error("PackedReadStore: disk write failed on " + backing_path_);
-            }
-        }
+                           bool flipped_canon, const carina::Hash128& h, uint8_t trio_hap = 0, bool with_quality = false) {
+        const size_t dna = ((uint64_t)len + 3) / 4;
+        if (with_quality && nbytes != dna + ((uint64_t)rle_len + 3) / 4)
+            throw std::invalid_argument("PackedReadStore: inconsistent quality length");
+        const bool indexed = with_quality && carina::RunQuality::index(packed_bytes + dna, nbytes - dna, quality_tmp_);
         ReadMeta rm;
         rm.byte_off = cur_byte_off_;
+        write_bytes(packed_bytes, indexed ? dna : nbytes);
+        if (indexed) write_bytes(quality_tmp_.data(), quality_tmp_.size());
         rm.len = len;
         rm.rle_len = rle_len;
         rm.mean_q = mean_q;
         rm.regime = regime;
-        rm.flags = flipped_canon ? 1u : 0u;
+        rm.flags = (uint8_t)((flipped_canon ? 1u : 0u) | (with_quality ? 8u : 0u) | (indexed ? 16u : 0u));
         rm.trio_hap = trio_hap;
         rm.h = h;
-        uint32_t idx = (uint32_t)meta.size();
-        meta.push_back(rm);
-        cur_byte_off_ += nbytes;
-        total_raw_bases += len;
-        total_rle_bases += rle_len;
-        return idx;
+        return remember(rm);
     }
 
     uint32_t append_seq(const std::string& seq, float mean_q, uint8_t regime,
@@ -186,6 +196,17 @@ public:
         uint32_t rle_len = pack_dna_2bit(seq, pack_tmp_);
         return append_packed(pack_tmp_.data(), pack_tmp_.size(),
                              (uint32_t)seq.size(), rle_len, mean_q, regime, flipped_canon, h, trio_hap);
+    }
+
+    // A read of another store as it is, with its qualities.
+    uint32_t append_read(const PackedReadStore& from, uint32_t rid) {
+        const ReadMeta& m = from.meta[rid];
+        const auto q = from.quality(rid, false);
+        ReadMeta next = m;
+        next.byte_off = cur_byte_off_;
+        next.flags &= 1u | 8u | 16u;
+        write_bytes(from.mmap_ptr_ + m.byte_off, ((uint64_t)m.len + 3) / 4 + q.bytes());
+        return remember(next);
     }
 
     bool finalize_and_mmap(bool sort_canonical = true) {
@@ -197,6 +218,7 @@ public:
         }
         wbuf_.clear(); wbuf_.shrink_to_fit();
         pack_tmp_.clear(); pack_tmp_.shrink_to_fit();
+        quality_tmp_.clear(); quality_tmp_.shrink_to_fit();
 
         if (sort_canonical && !meta.empty()) {
             std::sort(meta.begin(), meta.end(), [](const ReadMeta& a, const ReadMeta& b) {
@@ -236,6 +258,23 @@ public:
         dst.total_rle_bases = total_rle_bases;
         dst.cur_byte_off_ = cur_byte_off_;
         return dst.finalize_and_mmap(false);
+    }
+
+    bool same_seq_packed(uint32_t rid, const PackedReadStore& other, uint32_t other_rid) const noexcept {
+        const auto& a = meta[rid];
+        const auto& b = other.meta[other_rid];
+        if (a.len != b.len || a.rle_len != b.rle_len) return false;
+        if (a.len == 0) return true;
+        const uint8_t* pa = mmap_ptr_ + a.byte_off;
+        const uint8_t* pb = other.mmap_ptr_ + b.byte_off;
+        const size_t full = (size_t)(a.len >> 2);
+        if (full && std::memcmp(pa, pb, full) != 0) return false;
+        const uint32_t rem = a.len & 3u;
+        if (rem) {
+            const uint8_t mask = (uint8_t)((1u << (2u * rem)) - 1u);
+            if ((pa[full] & mask) != (pb[full] & mask)) return false;
+        }
+        return true;
     }
 
     void decode_seq(uint32_t rid, std::string& out) const {
@@ -296,6 +335,13 @@ public:
             ::madvise((void*)(mmap_ptr_ + from), (size_t)(to - from), MADV_DONTNEED);
     }
 
+    // The quality classes of the runs of a read, or of its reverse complement.
+    carina::RunQuality quality(uint32_t rid, bool rc) const {
+        const auto& rm = meta[rid];
+        if ((rm.flags & 8u) == 0u) return {};
+        return {mmap_ptr_ + rm.byte_off + (((uint64_t)rm.len + 3ULL) >> 2), rm.rle_len, rc, (rm.flags & 16u) != 0u};
+    }
+
     void release_page_cache() const {
         if (mmap_ptr_ && mmap_size_ > 0) {
             ::madvise((void*)mmap_ptr_, mmap_size_, MADV_DONTNEED);
@@ -307,11 +353,25 @@ public:
     bool is_contained(uint32_t rid) const { return (meta[rid].flags & 4u) != 0; }
 
 private:
+    void write_bytes(const uint8_t* bytes, size_t n) {
+        if (n && std::fwrite(bytes, 1, n, wfp_) != n)
+            throw std::runtime_error("PackedReadStore: disk write failed on " + backing_path_);
+        cur_byte_off_ += n;
+    }
+
+    uint32_t remember(const ReadMeta& m) {
+        const uint32_t idx = (uint32_t)meta.size();
+        meta.push_back(m);
+        total_raw_bases += m.len;
+        total_rle_bases += m.rle_len;
+        return idx;
+    }
+
     std::string backing_path_;
     bool owns_file_ = true;
     FILE* wfp_ = nullptr;
     std::vector<char> wbuf_;
-    std::vector<uint8_t> pack_tmp_;
+    std::vector<uint8_t> pack_tmp_, quality_tmp_;
     uint64_t cur_byte_off_ = 0;
     int fd_ = -1;
     const uint8_t* mmap_ptr_ = nullptr;
@@ -369,293 +429,128 @@ public:
 };
 
 // =============================================================================
-// Parallel Batch Streaming FASTQ/FASTA(.gz) Loader
+// Reads from files
 // =============================================================================
-static inline bool stream_load_packed_reads(
-    const std::vector<std::string>& paths,
-    const std::string& backing_2bit_path,
-    PackedReadStore& store,
-    carina::RegimeMixture& mix_out,
-    int n_threads = 16
-) {
-    (void)n_threads;
-    if (!store.open_for_write(backing_2bit_path, true)) {
-        std::cerr << "[ERROR] Cannot open 2-bit store backing file: " << backing_2bit_path << "\n";
-        return false;
-    }
 
-    // Split input reads on maximal contiguous non-ACGT ('N'/IUPAC) runs BEFORE canonicalization
-    // (100% RC-invariant) and keep only unambiguous segments >= kMinSegBp (matching GEOM_SPAN_BP).
-    // Quality strings are discarded so the external-memory engine is strictly quality-invariant.
-    constexpr size_t kMinSegBp = 605;
-    struct PackedRecOut {
-        std::vector<uint8_t> packed;
-        uint32_t len = 0;
-        uint32_t rle_len = 0;
-        bool flipped = false;
-        carina::Hash128 h;
-    };
-    const size_t BATCH_SZ = 8192;
-    std::vector<std::string> batch_in;
-    batch_in.reserve(BATCH_SZ);
-    std::vector<std::vector<PackedRecOut>> batch_out;
-
-    auto flush_batch = [&]() {
-        if (batch_in.empty()) return;
-        const size_t B = batch_in.size();
-        batch_out.resize(B);
-        #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 64)
-        for (size_t i = 0; i < B; ++i) {
-            auto& dst = batch_out[i];
-            dst.clear();
-            const std::string& raw = batch_in[i];
-            const size_t L = raw.size();
-            size_t pos = 0;
-            while (pos < L) {
-                while (pos < L) {
-                    const char c = raw[pos];
-                    if (c == 'A' || c == 'a' || c == 'C' || c == 'c' ||
-                        c == 'G' || c == 'g' || c == 'T' || c == 't') break;
-                    ++pos;
-                }
-                const size_t sb = pos;
-                while (pos < L) {
-                    const char c = raw[pos];
-                    if (!(c == 'A' || c == 'a' || c == 'C' || c == 'c' ||
-                          c == 'G' || c == 'g' || c == 'T' || c == 't')) break;
-                    ++pos;
-                }
-                if (pos - sb < kMinSegBp) continue;
-                std::string s = carina::normalize_seq_keep_n(raw.substr(sb, pos - sb));
-                std::string rc = carina::revcomp_keep_n(s);
-                bool flipped = false;
-                if (rc < s) { s.swap(rc); flipped = true; }
-                PackedRecOut pr;
-                pr.len = (uint32_t)s.size();
-                pr.flipped = flipped;
-                pr.h = fast_hash_seq128(s);
-                pr.rle_len = pack_dna_2bit(s, pr.packed);
-                dst.push_back(std::move(pr));
-            }
-        }
-        for (size_t i = 0; i < B; ++i) {
-            for (const auto& pr : batch_out[i]) {
-                store.append_packed(pr.packed.data(), pr.packed.size(),
-                                    pr.len, pr.rle_len, 0.0f, 0, pr.flipped, pr.h, 0);
-            }
-            batch_out[i].clear();
-        }
-        batch_in.clear();
-    };
-
+// Every read of a FASTQ, FASTA or BAM file, compressed or not: visit(bases, qualities), until that is false; without qualities where
+// the file has none. False if the file cannot be read, or is damaged as far as it was read.
+template <class Visit>
+static inline bool visit_reads(const std::string& path, const Visit& visit) {
+    if (carina::is_bam_file(path)) return carina::visit_bam(path, visit);
+    gzFile gz = gzopen(path.c_str(), "rb");
+    if (!gz) return false;
+    gzbuffer(gz, 4 << 20);
     std::vector<char> buf(65536);
     std::string line, seq, plus, qual;
-
-    for (const auto& path : paths) {
-        if (path.empty()) continue;
-        gzFile gz = gzopen(path.c_str(), "rb");
-        if (!gz) {
-            std::cerr << "[ERROR] Cannot open input read file: " << path << "\n";
-            return false;
-        }
-        gzbuffer(gz, 4 << 20);
-        seq.clear();
-        bool trunc_rec = false;
-        while (carina::gz_readline(gz, line, buf)) {
-            if (line.empty()) continue;
-            if (line[0] == '@') {
-                if (!carina::gz_readline(gz, seq, buf) ||
-                    !carina::gz_readline(gz, plus, buf) ||
-                    !carina::gz_readline(gz, qual, buf)) {
-                    trunc_rec = true;
-                    break;
-                }
-                if (!seq.empty()) {
-                    qual.clear();
-                    batch_in.push_back(std::move(seq));
-                    if (batch_in.size() >= BATCH_SZ) flush_batch();
-                }
-            } else if (line[0] == '>') {
-                if (!seq.empty()) {
-                    batch_in.push_back(std::move(seq));
-                    seq.clear();
-                    if (batch_in.size() >= BATCH_SZ) flush_batch();
-                }
-                while (carina::gz_readline(gz, line, buf)) {
-                    if (line.empty()) continue;
-                    if (line[0] == '>') {
-                        if (!seq.empty()) {
-                            batch_in.push_back(std::move(seq));
-                            seq.clear();
-                            if (batch_in.size() >= BATCH_SZ) flush_batch();
-                        }
-                    } else {
-                        seq += line;
-                    }
-                }
-                if (!seq.empty()) {
-                    batch_in.push_back(std::move(seq));
-                    seq.clear();
-                }
-                break;
+    bool whole = true, more = true;
+    while (more && whole && carina::gz_readline(gz, line, buf)) {
+        if (line.empty()) continue;
+        if (line[0] == '@') {
+            whole = carina::gz_readline(gz, seq, buf) && carina::gz_readline(gz, plus, buf) && carina::gz_readline(gz, qual, buf);
+            if (whole && !seq.empty()) more = visit(std::move(seq), std::move(qual));
+            seq.clear();
+        } else if (line[0] == '>') {
+            seq.clear();
+            while (more && carina::gz_readline(gz, line, buf)) {
+                if (line.empty()) continue;
+                if (line[0] != '>') { seq += line; continue; }
+                if (!seq.empty()) more = visit(std::move(seq), std::string());
+                seq.clear();
             }
-        }
-        flush_batch();
-        int gz_err = Z_OK;
-        gzerror(gz, &gz_err);
-        bool eof_ok = (gzeof(gz) != 0) && (gz_err == Z_OK || gz_err == Z_STREAM_END);
-        int close_rc = gzclose(gz);
-        if (trunc_rec || !eof_ok || close_rc != Z_OK) {
-            std::cerr << "[ERROR] Corrupt or truncated input: " << path << "\n";
-            return false;
+            if (more && !seq.empty()) more = visit(std::move(seq), std::string());
+            break;
+        } else {
+            whole = false; // neither format
         }
     }
+    if (!more) { gzclose(gz); return true; }
+    int gz_err = Z_OK;
+    gzerror(gz, &gz_err);
+    const bool at_end = gzeof(gz) != 0 && (gz_err == Z_OK || gz_err == Z_STREAM_END);
+    return gzclose(gz) == Z_OK && at_end && whole;
+}
 
-    if (!store.finalize_and_mmap(true)) {
-        std::cerr << "[ERROR] Failed to finalize & mmap PackedReadStore\n";
+// The reads of all files, each in the smaller one of its two orientations and split where a base is not known. A store is sorted by what
+// its reads are, so that nothing depends on the order of the input or on the strand that was read. Pieces of kLongRead bases or more can
+// overlap each other: they make the assembly. Shorter ones only tell what is right where they fit. Of a quality string the decade of the
+// stated error probability is kept for every run; where a file has none, or all are of the best class, nothing is stored.
+// `in_file`: how many reads every file has.
+constexpr size_t kLongRead = 605, kShortRead = 50;
+static inline bool load_reads(const std::vector<std::string>& paths, const std::string& directory, PackedReadStore& longer, PackedReadStore& shorter, [[maybe_unused]] int n_threads, std::vector<size_t>* in_file = nullptr) {
+    if (!longer.open_for_write(directory + "/raw_reads.2bit", true) || !shorter.open_for_write(directory + "/short_reads.2bit", true)) {
+        std::cerr << "[ERROR] Cannot write reads to " << directory << "\n";
         return false;
     }
-
-    mix_out = carina::RegimeMixture{};
-    const size_t N = store.size();
-    if (N == 0) return true;
-
-    // Stream ALL N reads through fixed 128 MiB 2-hash atomic 21-mer solidity bitsets with exact f_bg debiasing,
-    // then fit on a deterministic count+bp stratified sample and assign ALL N reads in full 2D (log10(L), f_solid)!
-    uint64_t tot_bp = 0;
-    for (size_t i = 0; i < N; ++i) tot_bp += (uint64_t)store.meta[i].len;
-    const uint32_t fmh_shift = carina::em_detail::choose_fmh_shift(tot_bp);
-    const uint64_t fmh_mask = (1ULL << fmh_shift) - 1ULL;
-    const size_t nw = 1ULL << (carina::em_detail::FMH_TABLE_BITS - 6);
-    std::vector<uint64_t> seen1a(nw, 0ULL), seen2a(nw, 0ULL), seen1b(nw, 0ULL), seen2b(nw, 0ULL);
-    #pragma omp parallel num_threads(n_threads)
-    {
-        std::string seq_buf;
-        #pragma omp for schedule(dynamic, 256)
-        for (size_t i = 0; i < N; ++i) {
-            store.decode_seq((uint32_t)i, seq_buf);
-            carina::em_detail::accumulate_seen_seq(seq_buf, fmh_shift, fmh_mask, seen1a, seen2a, seen1b, seen2b);
-        }
-    }
-    const double f_bg = carina::em_detail::compute_seen1_bg_rate(seen1a, seen1b);
-    seen1a.clear(); seen1a.shrink_to_fit();
-    seen1b.clear(); seen1b.shrink_to_fit();
-
-    const size_t max_samp = 50000;
-    std::vector<size_t> samp_ids;
-    std::vector<double> s_w;
-    if (N <= max_samp) {
-        samp_ids.resize(N);
-        std::iota(samp_ids.begin(), samp_ids.end(), 0);
-        s_w.assign(N, 1.0);
-    } else {
-        // Order-invariant count + cumulative-bp stratification with canonical hash tie-break & exact Voronoi weights
-        std::vector<size_t> lidx(N);
-        std::iota(lidx.begin(), lidx.end(), 0);
-        std::sort(lidx.begin(), lidx.end(), [&](size_t a, size_t b) {
-            if (store.meta[a].len != store.meta[b].len) return store.meta[a].len < store.meta[b].len;
-            if (store.meta[a].h.h1 != store.meta[b].h.h1) return store.meta[a].h.h1 < store.meta[b].h.h1;
-            if (store.meta[a].h.h2 != store.meta[b].h.h2) return store.meta[a].h.h2 < store.meta[b].h.h2;
-            return a < b;
-        });
-        const size_t half = max_samp / 2;
-        std::vector<size_t> sel;
-        sel.reserve(max_samp + 4);
-        sel.push_back(0);
-        sel.push_back(N - 1);
-        for (size_t s = 0; s < half; ++s) sel.push_back((s * N) / half);
-        std::vector<uint64_t> cbp(N + 1, 0ULL);
-        for (size_t i = 0; i < N; ++i) cbp[i + 1] = cbp[i] + (uint64_t)std::max<uint32_t>(1u, store.meta[lidx[i]].len);
-        uint64_t tot_c = cbp[N];
-        for (size_t s = 0; s < half; ++s) {
-            uint64_t target = (uint64_t)(((unsigned __int128)s * (unsigned __int128)tot_c) / (unsigned __int128)half);
-            auto it = std::upper_bound(cbp.begin() + 1, cbp.end(), target);
-            size_t pos = (size_t)std::clamp<ptrdiff_t>((ptrdiff_t)(it - cbp.begin()) - 1, 0, (ptrdiff_t)N - 1);
-            sel.push_back(pos);
-        }
-        std::sort(sel.begin(), sel.end());
-        sel.erase(std::unique(sel.begin(), sel.end()), sel.end());
-        samp_ids.resize(sel.size());
-        s_w.resize(sel.size(), 1.0);
-        for (size_t k = 0; k < sel.size(); ++k) {
-            samp_ids[k] = lidx[sel[k]];
-            double lo = (k == 0) ? 0.0 : 0.5 * ((double)sel[k - 1] + (double)sel[k]);
-            double hi = (k + 1 == sel.size()) ? (double)N : 0.5 * ((double)sel[k] + (double)sel[k + 1]);
-            s_w[k] = std::max(1.0, hi - lo);
-        }
-    }
-    const size_t Ns = samp_ids.size();
-    std::vector<size_t> s_lens(Ns);
-    std::vector<double> s_x0(Ns), s_x1(Ns);
-    std::vector<uint8_t> s_h1(Ns, 0);
-    #pragma omp parallel num_threads(n_threads)
-    {
-        std::string seq_buf;
-        #pragma omp for schedule(dynamic, 256)
-        for (size_t k = 0; k < Ns; ++k) {
-            size_t i = samp_ids[k];
-            store.decode_seq((uint32_t)i, seq_buf);
-            s_lens[k] = seq_buf.size();
-            s_x0[k] = std::log10(std::max(10.0, (double)s_lens[k]));
-            auto [n_samp, n_sol] = carina::em_detail::score_solid_seq(seq_buf, fmh_shift, fmh_mask, seen2a, seen2b);
-            s_h1[k] = (n_samp > 0) ? 1 : 0;
-            s_x1[k] = carina::em_detail::debias_fsolid(n_samp, n_sol, f_bg);
-        }
-    }
-    std::vector<int> samp_reg;
-    mix_out = carina::em_detail::fit_2d_gmm_bic_from_features(s_lens, s_x0, s_x1, s_h1, samp_reg, &s_w, n_threads);
-    if (mix_out.M <= 1) {
-        for (size_t i = 0; i < N; ++i) store.meta[i].regime = 0;
-        if (!mix_out.regimes.empty()) mix_out.regimes[0].count = (int)std::min<size_t>(N, 2000000000ULL);
-    } else {
-        std::vector<int64_t> rcnt(mix_out.M, 0);
-        #pragma omp parallel num_threads(n_threads)
-        {
-            std::string seq_buf;
-            std::vector<int64_t> lcnt(mix_out.M, 0);
-            #pragma omp for schedule(dynamic, 256)
-            for (size_t i = 0; i < N; ++i) {
-                store.decode_seq((uint32_t)i, seq_buf);
-                double ll = std::log10(std::max(10.0, (double)seq_buf.size()));
-                auto [n_samp, n_sol] = carina::em_detail::score_solid_seq(seq_buf, fmh_shift, fmh_mask, seen2a, seen2b);
-                bool h1 = (n_samp > 0);
-                double fs = h1 ? carina::em_detail::debias_fsolid(n_samp, n_sol, f_bg) : 0.0;
-                int best_m = 0;
-                double best_s = -1e300;
-                for (int m = 0; m < mix_out.M; ++m) {
-                    const auto& rp = mix_out.regimes[m];
-                    double v0 = std::max(0.01, rp.std_log_len * rp.std_log_len);
-                    double d0 = ll - rp.mean_log_len;
-                    double sc = std::log(std::max(1e-12, rp.pi)) - 0.5 * (std::log(2.0 * M_PI * v0) + d0 * d0 / v0);
-                    if (h1) {
-                        double v1 = std::max(0.0025, rp.std_fsolid * rp.std_fsolid);
-                        double d1 = fs - rp.mean_fsolid;
-                        sc -= 0.5 * (std::log(2.0 * M_PI * v1) + d1 * d1 / v1);
+    struct Packed {
+        std::vector<uint8_t> bytes;
+        uint32_t len = 0, rle_len = 0;
+        bool flipped = false, with_quality = false;
+        carina::Hash128 h;
+    };
+    constexpr size_t kBatchBases = 64 << 20;
+    std::vector<std::pair<std::string, std::string>> batch; // bases, qualities
+    std::vector<std::vector<Packed>> packed;
+    size_t in_batch = 0;
+    auto flush = [&] {
+        packed.resize(std::max(packed.size(), batch.size()));
+        #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 16)
+        for (size_t i = 0; i < batch.size(); ++i) {
+            const auto& [raw, stated] = batch[i];
+            auto known = [&](size_t k) { return std::strchr("ACGTacgt", raw[k]) != nullptr && raw[k] != 0; };
+            for (size_t at = 0; at < raw.size(); ) {
+                if (!known(at)) { ++at; continue; }
+                const size_t beg = at;
+                size_t end = at; // behind the last base that is known
+                for (; at < raw.size() && at - end < kShortRead; ++at) if (known(at)) end = at + 1;
+                if (end - beg < kShortRead) continue;
+                std::string s = carina::normalize_seq_keep_n(raw.substr(beg, end - beg)), rc = carina::revcomp_keep_n(s);
+                Packed r;
+                r.flipped = rc < s;
+                if (r.flipped) s.swap(rc);
+                for (size_t k = 1; k < s.size(); ++k) if (s[k] == 'N') s[k] = s[k - 1];
+                r.len = (uint32_t)s.size();
+                r.h = fast_hash_seq128(s);
+                r.rle_len = pack_dna_2bit(s, r.bytes);
+                if (stated.size() == raw.size()) {
+                    std::vector<uint8_t> classes;
+                    for (size_t k = 0; k < s.size(); ++k) {
+                        const uint8_t c = quality_class(stated[r.flipped ? end - 1 - k : beg + k]);
+                        if (k == 0 || s[k] != s[k - 1]) classes.push_back(c); else classes.back() = std::max(classes.back(), c);
                     }
-                    if (sc > best_s) { best_s = sc; best_m = m; }
+                    const size_t bases = r.bytes.size();
+                    r.with_quality = pack_quality(classes, r.bytes);
+                    // reads of the same bases are told apart by their qualities
+                    for (size_t k = bases; k < r.bytes.size(); ++k) r.h.h2 = carina::splitmix64(r.h.h2 ^ r.bytes[k]);
                 }
-                store.meta[i].regime = (uint8_t)best_m;
-                lcnt[best_m]++;
-            }
-            #pragma omp critical
-            for (int m = 0; m < mix_out.M; ++m) rcnt[m] += lcnt[m];
-        }
-        std::vector<uint64_t> rbp((size_t)mix_out.M, 0ULL);
-        for (size_t i = 0; i < N; ++i) {
-            uint8_t rg = store.meta[i].regime;
-            if (rg < (uint8_t)mix_out.M) rbp[rg] += (uint64_t)store.meta[i].len;
-        }
-        constexpr double STROBE_RAW_SPAN = 4.0 * (9.0 + 18.0 * 3.0) * (4.0 / 3.0);
-        for (int m = 0; m < mix_out.M; ++m) {
-            mix_out.regimes[m].count = (int)std::min<int64_t>(rcnt[m], 2000000000LL);
-            mix_out.regimes[m].pi = (double)rcnt[m] / (double)std::max<size_t>(1, N);
-            if (rcnt[m] > 0) {
-                mix_out.regimes[m].mean_len = (double)rbp[m] / (double)rcnt[m];
-                mix_out.regimes[m].is_short = (mix_out.regimes[m].mean_len < 1.8 * STROBE_RAW_SPAN);
+                packed[i].push_back(std::move(r));
             }
         }
+        for (size_t i = 0; i < batch.size(); ++i) {
+            for (const Packed& r : packed[i]) (r.len >= kLongRead ? longer : shorter).append_packed(r.bytes.data(), r.bytes.size(), r.len, r.rle_len, 0.0f, 0, r.flipped, r.h, 0, r.with_quality);
+            packed[i].clear();
+        }
+        batch.clear();
+        in_batch = 0;
+    };
+    for (const auto& path : paths) {
+        size_t reads = 0;
+        const bool ok = visit_reads(path, [&](std::string&& s, std::string&& q) {
+            ++reads;
+            in_batch += s.size();
+            batch.emplace_back(std::move(s), std::move(q));
+            if (in_batch >= kBatchBases) flush();
+            return true;
+        });
+        flush();
+        if (!ok) {
+            std::cerr << "[ERROR] Cannot open or read (corrupt/truncated input): " << path << "\n";
+            return false;
+        }
+        if (in_file) in_file->push_back(reads);
     }
-    return true;
+    if (longer.finalize_and_mmap(true) && shorter.finalize_and_mmap(true)) return true;
+    std::cerr << "[ERROR] Cannot read back the reads written to " << directory << "\n";
+    return false;
 }
 
 // =============================================================================
@@ -677,7 +572,7 @@ public:
     uint64_t n_hap2_kmers = 0;
 
     // For each of 65,536 buckets: sorted entries ((x >> 16) << 1) | hap_bit
-    std::vector<std::vector<uint64_t>> fbuckets;
+    std::vector<ParentMarkers> fbuckets;
 
     static inline uint64_t yak_hash64(uint64_t key, uint64_t mask) {
         key = (~key + (key << 21)) & mask;
@@ -1035,7 +930,7 @@ public:
                 for (size_t i = 0; i < rows.size(); ++i) {
                     auto& v = rows[i];
                     std::sort(v.begin(), v.end());
-                    fbuckets[g + i * groups].assign(v.begin(), v.end());
+                    fbuckets[g + i * groups].assign(v);
                 }
             }
         }
@@ -1047,11 +942,184 @@ public:
         n_hap1_kmers = n_h1;
         n_hap2_kmers = n_h2;
         active = true;
+        size_t table_bytes = fbuckets.capacity() * sizeof(ParentMarkers);
+        for (const auto& block : fbuckets) table_bytes += block.bytes();
         std::cerr << "[CARINA-TRIO] Loaded parental hap-mers (k=" << k
                   << " cnt=" << min_cnt1 << ".." << max_cnt1 << "/" << min_cnt2 << ".." << max_cnt2
                   << " threads=" << workers
                   << "): hap1=" << n_hap1_kmers << " hap2=" << n_hap2_kmers << " (~"
-                  << ((n_hap1_kmers + n_hap2_kmers) * 8 / (1024 * 1024)) << " MB)\n";
+                  << (table_bytes / (1024 * 1024)) << " MiB)\n";
+        return true;
+    }
+
+    // How often every k-mer of a set of sequences occurs, both strands together, by the hash that a yak file would hold.
+    class WordCounts {
+    public:
+        static constexpr size_t kShards = 256; // by the last bits of the hash
+        struct Word { uint64_t x; uint64_t n; };
+        explicit WordCounts(int k) : k_(k), found_(kShards), counts_(kShards) {}
+
+        // visit_all(add): calls add(sequence) for every one.
+        template <class VisitAll>
+        bool count(const VisitAll& visit_all, [[maybe_unused]] int n_threads) {
+            std::vector<std::string> batch;
+            size_t bases = 0;
+            auto flush = [&] {
+                #pragma omp parallel num_threads(n_threads)
+                {
+                    std::vector<std::vector<uint64_t>> mine(kShards);
+                    #pragma omp for schedule(dynamic, 16) nowait
+                    for (size_t i = 0; i < batch.size(); ++i) words(batch[i], [&](uint64_t x) { mine[x % kShards].push_back(x); });
+                    #pragma omp critical(carina_word_counts)
+                    for (size_t s = 0; s < kShards; ++s) found_[s].insert(found_[s].end(), mine[s].begin(), mine[s].end());
+                }
+                #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1)
+                for (size_t s = 0; s < kShards; ++s) if (found_[s].size() > counts_[s].size() / 2) settle(s); // each pass over the counts is paid for by new words
+                batch.clear();
+                bases = 0;
+            };
+            const bool ok = visit_all([&](std::string&& s) {
+                bases += s.size();
+                batch.push_back(std::move(s));
+                if (bases >= (size_t{64} << 20)) flush();
+            });
+            flush();
+            #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1)
+            for (size_t s = 0; s < kShards; ++s) settle(s);
+            return ok;
+        }
+        const std::vector<Word>& operator[](size_t shard) const { return counts_[shard]; }
+        // Counts between which a word is neither an error nor a repeat, and the count of the typical word that is no error.
+        std::array<int, 3> usual() const {
+            constexpr size_t kMost = 4096;
+            std::vector<uint64_t> mass(kMost, 0), distinct(kMost, 0);
+            uint64_t all = 0, often = 0, again = 0;
+            for (const auto& v : counts_) for (const Word& w : v) {
+                const size_t c = (size_t)std::min<uint64_t>(w.n, kMost - 1);
+                mass[c] += w.n;
+                ++distinct[c];
+                all += w.n;
+                if (w.n >= 5) often += w.n;
+                if (w.n >= 2) again += w.n;
+            }
+            int typical = 0;
+            for (uint64_t c = 2, sum = 0; c < kMost && 2 * sum < again; ++c) { sum += mass[c]; typical = (int)c; }
+            const auto [least, most] = bounds_from_hist(mass.data(), distinct.data(), kMost, all, often, INT32_MAX);
+            return {least, most, typical};
+        }
+
+    private:
+        int k_;
+        std::vector<std::vector<uint64_t>> found_;
+        std::vector<std::vector<Word>> counts_;
+
+        template <class Visit>
+        void words(const std::string& s, const Visit& visit) const {
+            const uint64_t mask = (1ULL << (2 * k_)) - 1ULL;
+            uint64_t forward = 0, back = 0;
+            int run = 0;
+            for (const char ch : s) {
+                const char* const at = ch ? std::strchr("AaCcGgTt", ch) : nullptr;
+                if (!at) { run = 0; continue; }
+                const uint64_t c = carina::base2code(ch);
+                forward = ((forward << 2) | c) & mask;
+                back = (back >> 2) | ((3ULL - c) << (2 * (k_ - 1)));
+                if (++run >= k_) visit(yak_hash64(std::min(forward, back), mask));
+            }
+        }
+        void settle(size_t s) {
+            auto& f = found_[s];
+            if (f.empty()) return;
+            std::sort(f.begin(), f.end());
+            std::vector<Word> sum;
+            const auto& old = counts_[s];
+            size_t i = 0;
+            for (size_t a = 0, b = 0; a < f.size(); a = b) {
+                for (b = a; b < f.size() && f[b] == f[a]; ++b) {}
+                while (i < old.size() && old[i].x < f[a]) sum.push_back(old[i++]);
+                sum.push_back({f[a], (uint64_t)(b - a) + (i < old.size() && old[i].x == f[a] ? old[i++].n : 0ULL)});
+            }
+            sum.insert(sum.end(), old.begin() + (ptrdiff_t)i, old.end());
+            counts_[s].swap(sum);
+            std::vector<uint64_t>().swap(f);
+        }
+    };
+
+    // The same markers from the reads of both parents (`paternal`, `maternal`: files). Where one of them is not given, what the child has
+    // as often as its genome and the other parent never is from the missing one; and what that parent has, too, but the child on one of
+    // its two haplotypes only, is on the other: as far as that shows in how often it is read, with an error in 20.
+    bool learn_from_reads(const std::string& paternal, const std::string& maternal, const PackedReadStore& child, int n_threads) {
+        active = false;
+        k = 31;
+        k_mask = (1ULL << (2 * k)) - 1ULL;
+        std::array<WordCounts, 2> of{WordCounts(k), WordCounts(k)};
+        std::array<std::array<int, 3>, 2> usual{};
+        const std::array<std::string, 2> paths{paternal, maternal};
+        const char* const role[2] = {"paternal", "maternal"};
+        for (size_t h = 0; h < 2; ++h) {
+            size_t reads = 0;
+            const bool ok = paths[h].empty()
+                ? of[h].count([&](const auto& add) { std::string s; for (uint32_t r = 0; r < child.size(); ++r) { child.decode_seq(r, s); add(std::string(s)); } return true; }, n_threads)
+                : of[h].count([&](const auto& add) { return visit_reads(paths[h], [&](std::string&& s, std::string&&) { ++reads; add(std::move(s)); return true; }); }, n_threads);
+            if (!ok || (!paths[h].empty() && reads == 0)) {
+                std::cerr << "[ERROR] Cannot read, or no reads in, the " << role[h] << " file " << paths[h] << "\n";
+                return false;
+            }
+            usual[h] = of[h].usual();
+            // Every place of either haplotype of a parent has to be covered, or what is missing in its reads says nothing.
+            if (!paths[h].empty() && usual[h][2] < 12) {
+                std::cerr << "[ERROR] Too few " << role[h] << " reads: a typical 31-mer is seen " << usual[h][2] << " times in " << paths[h] << "; at least 12 are needed.\n";
+                return false;
+            }
+        }
+        // Every word that one of the two has, the other, or both.
+        auto compare = [&](const auto& only, const auto& shared) {
+            for (size_t s = 0; s < WordCounts::kShards; ++s) {
+                const auto &a = of[0][s], &b = of[1][s];
+                size_t i = 0, j = 0;
+                while (i < a.size() || j < b.size()) {
+                    if (j == b.size() || (i < a.size() && a[i].x < b[j].x)) only(a[i++], 0);
+                    else if (i == a.size() || b[j].x < a[i].x) only(b[j++], 1);
+                    else shared(a[i++], b[j++]);
+                }
+            }
+        };
+        auto usual_in = [&](uint64_t n, size_t h) { return n >= (uint64_t)usual[h][0] && n <= (uint64_t)usual[h][1]; };
+        const bool both = !paternal.empty() && !maternal.empty();
+        const size_t missing = paternal.empty() ? 0 : 1; // whose place the child has taken
+        uint64_t once = 0;                               // the child has a word on one haplotype if it is read no more than so often
+        if (!both) {
+            std::vector<uint64_t> read(4097, 0);
+            uint64_t ours = 0, all = 0;
+            compare([&](const auto& w, size_t h) { if (h == missing && usual_in(w.n, h)) { ++read[std::min<uint64_t>(w.n, 4096)]; ++ours; ++all; } },
+                    [&](const auto& a, const auto& b) { all += usual_in((missing == 0 ? a : b).n, missing); });
+            uint64_t depth = 0;
+            for (uint64_t sum = 0; depth < 4096 && 2 * sum < ours; ++depth) sum += read[depth + 1];
+            // Of a word read n times: how many of one haplotype, and how many of both, are read so? Poisson, with depth d and with 2 d.
+            const double most = ((double)depth + std::log((double)(ours + 1) / (19.0 * (double)(std::max(all, 2 * ours) - 2 * ours + 1)))) / std::log(2.0);
+            once = most > 0.0 ? (uint64_t)most : 0;
+        }
+        std::vector<std::vector<uint64_t>> raw_bkt(FAST_BKTS);
+        std::array<uint64_t, 2> found{};
+        auto mark = [&](uint64_t x, size_t h) {
+            raw_bkt[(size_t)(x & FAST_MASK)].push_back(((x >> FAST_BITS) << 1) | h);
+            ++found[h];
+        };
+        compare([&](const auto& w, size_t h) { if ((both || h == missing) && usual_in(w.n, h)) mark(w.x, h); },
+                [&](const auto& a, const auto& b) { if (!both && usual_in(a.n, 0) && usual_in(b.n, 1) && (missing == 0 ? a : b).n <= once) mark(a.x, 1 - missing); });
+        fbuckets.assign(FAST_BKTS, {});
+        #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 256)
+        for (size_t f = 0; f < fbuckets.size(); ++f) {
+            auto& v = raw_bkt[f];
+            std::sort(v.begin(), v.end());
+            fbuckets[f].assign(v);
+            std::vector<uint64_t>().swap(v);
+        }
+        n_hap1_kmers = found[0];
+        n_hap2_kmers = found[1];
+        active = true;
+        std::cerr << "[CARINA-TRIO] Learned parental hap-mers (k=" << k << " cnt=" << usual[0][0] << ".." << usual[0][1] << "/" << usual[1][0] << ".." << usual[1][1]
+                  << "): hap1=" << n_hap1_kmers << " hap2=" << n_hap2_kmers << "\n";
         return true;
     }
 
@@ -1080,13 +1148,9 @@ public:
                 if (++l >= k && (stride == 1 || (i % stride) == 0)) {
                     uint64_t y = (xf < xr) ? xf : xr;
                     uint64_t x = yak_hash64(y, k_mask);
-                    const auto& bv = fbuckets[(size_t)(x & FAST_MASK)];
-                    uint64_t key_hi = x >> FAST_BITS;
-                    uint64_t target = key_hi << 1;
-                    auto it = std::lower_bound(bv.begin(), bv.end(), target);
-                    if (it != bv.end() && ((*it) >> 1) == key_hi) {
-                        if ((*it) & 1ULL) ++c2; else ++c1;
-                    }
+                    const unsigned parent = fbuckets[x & FAST_MASK].parent(x >> FAST_BITS);
+                    if (parent == 1) ++c1;
+                    if (parent == 2) ++c2;
                 }
             } else {
                 l = 0; xf = 0; xr = 0;
@@ -1139,11 +1203,8 @@ public:
                 if (++l >= k && (stride == 1 || (i % stride) == 0)) {
                     uint64_t y = (xf < xr) ? xf : xr;
                     uint64_t x = yak_hash64(y, k_mask);
-                    const auto& bv = fbuckets[(size_t)(x & FAST_MASK)];
-                    uint64_t key_hi = x >> FAST_BITS;
-                    auto it = std::lower_bound(bv.begin(), bv.end(), key_hi << 1);
-                    if (it != bv.end() && ((*it) >> 1) == key_hi) {
-                        bool is_h2 = ((*it) & 1ULL) != 0;
+                    if (const unsigned parent = fbuckets[x & FAST_MASK].parent(x >> FAST_BITS)) {
+                        const bool is_h2 = parent == 2;
                         if (is_h2) ++a2; else ++a1;
                         if (!(max_hp > 0 && last_hp_end != SIZE_MAX && i - (size_t)(k - 1) <= last_hp_end - (size_t)(max_hp - 1))) {
                             if (is_h2) {

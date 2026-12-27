@@ -2,6 +2,9 @@
 
 #include "carina/common.hpp"
 #include "carina/carina_ext_store.hpp"
+#include "carina/v10/first_reading.hpp"
+#include "carina/v10/length_law.hpp"
+#include "carina/v10/site_law.hpp"
 
 #include <algorithm>
 #include <array>
@@ -44,12 +47,13 @@ struct OvlEdge {
     int32_t v_beg = 0;   // coordinates on oriented v (reverse-complemented if rc())
     int32_t v_end = 0;
     uint32_t flags = 0;  // bit 0: rc, bit 1: u_suffix (u -> v oriented)
-    int32_t n_diff = 0;  // total HPC edits in aligned interior
+    uint16_t n_sub = 0, n_gap = 0; // substitutions and gaps of any length between the ends
     int16_t n_psv_agree = 0;
     int16_t n_psv_dis = 0;
     float score = 0.0f;
     float j_llr = 0.0f;  // signed coalescent LLR (0 when 0 shared informative sites)
     float places = 0.0f; // how often the shared sequence occurs in the reads: count of its third rarest seed
+    float unlike = 0.0f; // what the differences say against a join (nats)
 
     inline bool rc() const noexcept { return (flags & 1u) != 0; }
     inline bool u_suffix() const noexcept { return (flags & 2u) != 0; }
@@ -83,10 +87,6 @@ struct ReadPlace {
 static inline ReadPlace seen_from_other(ReadPlace p, int32_t length, int32_t other) noexcept {
     return {p.turned() ? other - length + p.start() : -p.start(), p.turned()};
 }
-// Where c begins on a, if b begins on a at the first place and c on b at the second.
-static inline ReadPlace chained(ReadPlace b_on_a, int32_t length_b, ReadPlace c_on_b, int32_t length_c) noexcept {
-    return {b_on_a.start() + (b_on_a.turned() ? length_b - c_on_b.start() - length_c : c_on_b.start()), b_on_a.turned() != c_on_b.turned()};
-}
 
 struct RepulsivePair {
     uint32_t lo = 0;
@@ -95,21 +95,19 @@ struct RepulsivePair {
     ReadPlace hi_on_lo = {};
 };
 
-// A read of the other parent over the same place.
-struct OtherVersion {
-    uint32_t read = UINT32_MAX;
-    ReadPlace place;     // of that read on this one
-};
-
 struct EcStats {
     bool ok = true;
     int rounds_run = 0;
     uint64_t total_reads = 0;
     uint64_t bases_changed = 0;
     uint64_t informative_sites = 0;
-    uint64_t flipped_het_rescued = 0;
+    uint64_t judged_again = 0;
+    uint64_t reads_cut = 0;       // to the piece that other reads confirm
     double emp_eps_hpc = 0.002;
     double wall_s = 0.0;
+    SiteLaw sites;      // what variants and repeated errors look like in the reads as they were read
+    LengthLaws lengths; // and where they differ in length
+    FirstReading first; // what was read where they were changed
 };
 
 constexpr double kResidualEps = 0.0005; // errors that correction left in the reads and the estimated rate does not show
@@ -125,26 +123,24 @@ struct OvlGraph {
     std::vector<OvlEdge> dovetails;
     std::vector<RepulsivePair> repulsive_pairs;
     std::vector<uint8_t> is_contained;
-    std::vector<uint8_t> is_chimeric;
     std::vector<ContAnchor> cont_parent;
-    std::vector<std::array<uint32_t, 2>> containers; // (contained read, one read that contains it), by contained read
+    struct Contained { uint32_t read = 0, in = 0, middle = 0; bool operator==(const Contained&) const = default; }; // a contained read, one of the graph that holds it, and the token of its forward strand at which the middle lies
+    std::vector<Contained> containers;   // by contained read
     std::vector<uint8_t> k_loc;          // 1 = haploid/hom, 2+ = locally polymorphic
     std::vector<float> hap_depth;
     std::vector<float> tot_depth;
     std::vector<float> compat_depth;
     std::vector<float> med_kmer_occ;
     std::vector<ListedShare> listed;     // sorted by read end; none where the index lists every overlap
-    std::vector<OtherVersion> other_version; // with parents: for every read the one of the other parent that shares most seeds with it
     double idx_med_occ = 0.0;
     double emp_eps_post = 0.0005;
     uint32_t seed = 0;                   // seed length (HPC tokens): the shortest sequence by which two reads are found
     uint64_t n_cross_cut = 0;
-    uint64_t n_chim_cut = 0;
     uint64_t n_cont_rescued = 0;         // saved by non-transitive containment rule
     double wall_s = 0.0;
 
     static constexpr uint32_t BIN_MAGIC = 0x43563130u; // "CV10"
-    static constexpr uint32_t BIN_VERSION = 4u;
+    static constexpr uint32_t BIN_VERSION = 6u;
 
     bool write_bin(const std::string& path) const {
         FILE* fp = std::fopen(path.c_str(), "wb");
@@ -153,22 +149,21 @@ struct OvlGraph {
             return n == 0 || std::fwrite(p, sz, n, fp) == n;
         };
         uint32_t hdr[4] = {BIN_MAGIC, BIN_VERSION, n_reads, seed};
-        uint64_t cnts[7] = {
+        uint64_t cnts[6] = {
             (uint64_t)dovetails.size(),
             (uint64_t)repulsive_pairs.size(),
-            n_cross_cut, n_chim_cut, n_cont_rescued,
+            n_cross_cut, n_cont_rescued,
             (uint64_t)containers.size(),
             (uint64_t)listed.size()
         };
         double dbl[2] = {idx_med_occ, emp_eps_post};
-        bool good = wr(hdr, 4, 4) && wr(cnts, 8, 7) && wr(dbl, 8, 2);
+        bool good = wr(hdr, 4, 4) && wr(cnts, 8, 6) && wr(dbl, 8, 2);
         if (good) good = wr(dovetails.data(), sizeof(OvlEdge), dovetails.size());
         if (good) good = wr(repulsive_pairs.data(), sizeof(RepulsivePair), repulsive_pairs.size());
         if (good) good = wr(containers.data(), sizeof(containers[0]), containers.size());
         if (good) good = wr(listed.data(), sizeof(ListedShare), listed.size());
         if (good && n_reads > 0) {
             good = wr(is_contained.data(), 1, n_reads)
-                && wr(is_chimeric.data(), 1, n_reads)
                 && wr(cont_parent.data(), sizeof(ContAnchor), n_reads)
                 && wr(k_loc.data(), 1, n_reads)
                 && wr(hap_depth.data(), sizeof(float), n_reads)
@@ -176,8 +171,6 @@ struct OvlGraph {
                 && wr(compat_depth.data(), sizeof(float), n_reads)
                 && wr(med_kmer_occ.data(), sizeof(float), n_reads);
         }
-        const uint64_t n_other = other_version.size();
-        if (good) good = wr(&n_other, 8, 1) && wr(other_version.data(), sizeof(OtherVersion), other_version.size());
         bool cl = (std::fflush(fp) == 0) && (std::fclose(fp) == 0);
         return good && cl;
     }
@@ -189,25 +182,23 @@ struct OvlGraph {
             return n == 0 || std::fread(p, sz, n, fp) == n;
         };
         uint32_t hdr[4] = {};
-        uint64_t cnts[7] = {};
+        uint64_t cnts[6] = {};
         double dbl[2] = {};
-        if (!rd(hdr, 4, 4) || hdr[0] != BIN_MAGIC || hdr[1] != BIN_VERSION || !rd(cnts, 8, 7) || !rd(dbl, 8, 2)) {
+        if (!rd(hdr, 4, 4) || hdr[0] != BIN_MAGIC || hdr[1] != BIN_VERSION || !rd(cnts, 8, 6) || !rd(dbl, 8, 2)) {
             std::fclose(fp);
             return false;
         }
         n_reads = hdr[2];
         seed = hdr[3];
         n_cross_cut = cnts[2];
-        n_chim_cut = cnts[3];
-        n_cont_rescued = cnts[4];
+        n_cont_rescued = cnts[3];
         idx_med_occ = dbl[0];
         emp_eps_post = dbl[1];
         dovetails.resize((size_t)cnts[0]);
         repulsive_pairs.resize((size_t)cnts[1]);
-        containers.resize((size_t)cnts[5]);
-        listed.resize((size_t)cnts[6]);
+        containers.resize((size_t)cnts[4]);
+        listed.resize((size_t)cnts[5]);
         is_contained.resize(n_reads);
-        is_chimeric.resize(n_reads);
         cont_parent.resize(n_reads);
         k_loc.resize(n_reads);
         hap_depth.resize(n_reads);
@@ -220,19 +211,12 @@ struct OvlGraph {
                  && rd(listed.data(), sizeof(ListedShare), listed.size());
         if (good && n_reads > 0) {
             good = rd(is_contained.data(), 1, n_reads)
-                && rd(is_chimeric.data(), 1, n_reads)
                 && rd(cont_parent.data(), sizeof(ContAnchor), n_reads)
                 && rd(k_loc.data(), 1, n_reads)
                 && rd(hap_depth.data(), sizeof(float), n_reads)
                 && rd(tot_depth.data(), sizeof(float), n_reads)
                 && rd(compat_depth.data(), sizeof(float), n_reads)
                 && rd(med_kmer_occ.data(), sizeof(float), n_reads);
-        }
-        uint64_t n_other = 0;
-        good = good && rd(&n_other, 8, 1) && n_other <= n_reads;
-        if (good) {
-            other_version.resize((size_t)n_other);
-            good = rd(other_version.data(), sizeof(OtherVersion), other_version.size());
         }
         std::fclose(fp);
         ok = good;
@@ -256,6 +240,7 @@ struct UnitigView {
     float mean_mocc = 0.0f;
     CopyClass copy_class = CopyClass::ONE_N;
     bool is_circular = false;
+    int64_t est_bp = 0;
 };
 
 struct UnitigLink {
@@ -287,8 +272,9 @@ struct BridgeVote {
 };
 
 struct PhaseEvidence {
-    std::vector<UnitigPairVote> hic_contacts; // undirected cis contact counts / log-odds
-    std::vector<BridgeVote> ul_paths;         // oriented (in_ou -> h_ou -> out_ou) UL threading votes
+    std::vector<UnitigPairVote> hic_contacts;     // undirected cis contact counts / log-odds
+    std::vector<UnitigPairVote> hic_raw_contacts; // directed mate-order (u1, u2, support) raw mapped Hi-C pairs for multi-scale re-pooling
+    std::vector<BridgeVote> ul_paths;             // oriented (in_ou -> h_ou -> out_ou) UL threading votes
     uint64_t n_ul_reads_mapped = 0;
     uint64_t n_hic_pairs_mapped = 0;
     uint64_t n_hic_contact_edges_raw = 0;
@@ -324,6 +310,9 @@ struct GfaLink {
     char t_ori = '+';
     int ovl_bp = 0;
 };
+
+// Reads that a consensus takes: of two that differ nothing tells which one is wrong.
+inline constexpr uint32_t kConsensus = 3u;
 
 struct ContigRecord {
     std::string name;

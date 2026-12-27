@@ -126,17 +126,21 @@ struct ReadSupport {
     }
 };
 
-inline ReadSupport count_read_kmers(const carina_ext::PackedReadStore& reads, uint64_t assembled_bp, double err_rate, [[maybe_unused]] int n_threads) {
+inline ReadSupport count_read_kmers(const std::vector<const carina_ext::PackedReadStore*>& stores, uint64_t assembled_bp, double err_rate, [[maybe_unused]] int n_threads) {
     constexpr int kK = 31;
     constexpr uint64_t kMask = (1ULL << 62) - 1ULL;
     constexpr size_t kMaxBytes = (size_t)8ULL << 30; // memory ceiling for multi-gigabase genomes
     detail::BlockedCbf2 count;
     // At coverage h a true 31-mer is seen once with probability h e^-h, an erroneous one h (1 - e^-(31 err)) times per
     // locus. Once is no confirmation when the second is 16 times likelier than the first.
-    const double h = (double)reads.total_raw_bases / (double)std::max<uint64_t>(1ULL, assembled_bp);
+    uint64_t bases = 0;
+    for (const auto* reads : stores) bases += reads->total_raw_bases;
+    const double h = (double)bases / (double)std::max<uint64_t>(1ULL, assembled_bp);
     const double p_err = 1.0 - std::exp(-(double)kK * std::clamp(err_rate, 1e-5, 0.25));
     const uint8_t unconfirmed = (std::exp(-h) * 16.0 < p_err) ? 1u : 0u;
-    count.init(std::min<size_t>(kMaxBytes, (size_t)(reads.total_raw_bases / 4ULL)));
+    count.init(std::min<size_t>(kMaxBytes, (size_t)(bases / 4ULL)));
+    for (const auto* store : stores) {
+    const carina_ext::PackedReadStore& reads = *store;
     const carina_ext::ReadWindows pages(reads, 128);
     #pragma omp parallel num_threads(n_threads)
     {
@@ -177,6 +181,7 @@ inline ReadSupport count_read_kmers(const carina_ext::PackedReadStore& reads, ui
         flush();
     }
     reads.release_page_cache();
+    }
     ReadSupport s;
     s.freeze(count, unconfirmed, n_threads);
     return s;

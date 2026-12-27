@@ -1,1 +1,3 @@
+recursive-include src/carina/cpp *.hpp *.cpp *.h *.c
 recursive-include tests *.cpp *.hpp
+recursive-include tests/data *

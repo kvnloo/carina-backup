@@ -1,5 +1,6 @@
 #pragma once
 
+#include "carina/v10/first_reading.hpp"
 #include "carina/v10/read_support.hpp"
 #include <algorithm>
 #include <array>
@@ -242,7 +243,15 @@ struct DeltaPage {
 // the consensus. Memory tiling partitions the queries only: every tile is
 // compared to the complete raw input, including unchanged reads.
 inline std::vector<int64_t> differences(const Store& raw, const Store& corrected, [[maybe_unused]] int threads,
-                                        size_t word_budget = (size_t{8} << 30) / Index::bytes_per_entry) {
+                                        size_t word_budget = 0) {
+    if (word_budget == 0) {
+        uint64_t tot_bp = 0;
+        for (const auto& rm : raw.meta) tot_bp += rm.len;
+        const size_t min_b = size_t{8} << 30;
+        const size_t max_b = size_t{32} << 30;
+        const size_t target_b = (size_t)std::clamp<uint64_t>(tot_bp / 3ULL, (uint64_t)min_b, (uint64_t)max_b);
+        word_budget = target_b / Index::bytes_per_entry;
+    }
     const carina_ext::ReadWindows pages(raw, 128);
     std::vector<int64_t> loss(raw.size());
     std::vector<DeltaPage> data(pages.size());
@@ -255,6 +264,10 @@ inline std::vector<int64_t> differences(const Store& raw, const Store& corrected
                 auto& d = data[p];
                 if (pack) d.packed.reserve(d.bytes);
                 for (uint32_t i : pages[p]) {
+                    if (raw.same_seq_packed(i, corrected, i)) {
+                        if (pack) d.ends.push_back({i, d.packed.size()});
+                        continue;
+                    }
                     raw.decode_seq(i, a);
                     corrected.decode_seq(i, b);
                     changes(a, b, [&](std::string_view seq, int sign) {
@@ -321,8 +334,9 @@ inline std::vector<int64_t> differences(const Store& raw, const Store& corrected
 }
 } // namespace read_choice
 
+// `first`: what was read where the corrected reads have something else.
 inline bool select_reads(const carina_ext::PackedReadStore& raw, carina_ext::PackedReadStore& corrected,
-                         const std::string& path, int n_threads) {
+                         const std::string& path, int n_threads, FirstReading& first) {
     const size_t n = raw.size();
     if (corrected.size() != n) return false;
     const auto loss = read_choice::differences(raw, corrected, n_threads);
@@ -331,13 +345,12 @@ inline bool select_reads(const carina_ext::PackedReadStore& raw, carina_ext::Pac
     if (!kept) return true;
     carina_ext::PackedReadStore target;
     if (!target.open_for_write(path, true)) return false;
-    std::string sequence;
+    std::vector<uint8_t> as_read(n, 0u);
     for (size_t i = 0; i < n; ++i) {
-        const auto& src = loss[i] > 0 ? raw : corrected;
-        src.decode_seq((uint32_t)i, sequence);
-        const auto& m = src.meta[i];
-        target.append_seq(sequence, m.mean_q, m.regime, src.is_flipped((uint32_t)i), m.h, m.trio_hap);
+        as_read[i] = loss[i] > 0;
+        target.append_read(as_read[i] ? raw : corrected, (uint32_t)i);
     }
+    first.forget(as_read);
     if (!target.finalize_and_mmap(false)) return false;
     corrected = std::move(target);
     return true;

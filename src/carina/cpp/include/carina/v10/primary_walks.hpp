@@ -148,8 +148,8 @@ private:
             // If the two lay at one locus they would share all sequence from where the later one begins to where the first one
             // ends. Most of it has to be a version of the other's, and its reads those of one locus, not of one more copy.
             const double alone = best.matched - best.score + (double)std::min(s.beyond_a[0], s.beyond_b[0]) + (double)std::min(s.beyond_a[1], s.beyond_b[1]);
-            double reads = 0.0;
-            for (const Meeting& m : s.places) reads += c_.rows[(size_t)a][(size_t)m.i].depth;
+            double reads = 0.0; // the same whichever of the two is `a`
+            for (const Meeting& m : s.places) reads += 0.5 * (c_.rows[(size_t)a][(size_t)m.i].depth + c_.rows[(size_t)b][(size_t)m.j].depth);
             const double evidence = best.matched / c_.read_length * (c_.depth - reads / (double)s.places.size() * std::log1p(c_.depth / c_.locus));
             if (best.matched > alone && evidence > c_.bar) out.push_back(std::move(s));
         }
@@ -410,7 +410,8 @@ private:
                 Piece& end = to_the_right ? walk.back() : walk.front();
                 const bool forward = end.turned != to_the_right; // the direction, on its own contig, in which it leaves
                 const int32_t entered = to_the_right ? end.first : end.last;
-                int64_t farthest = std::llround(c_.bar * c_.read_length / c_.locus); // what goes on there has to be worth a join
+                const int64_t worth_a_join = std::llround(c_.bar * c_.read_length / c_.locus);
+                int64_t farthest = worth_a_join;
                 const SameLocus* way = nullptr;
                 const Meeting* over = nullptr;
                 std::vector<const Meeting*> ahead;
@@ -420,9 +421,17 @@ private:
                     const size_t other = (size_t)(is_a ? s.b : s.a), side = (is_a ? forward : forward != s.turned) ? 1 : 0;
                     const int64_t gain = is_a ? s.beyond_b[side] - s.beyond_a[side] : s.beyond_a[side] - s.beyond_b[side];
                     if (used[other] || c_.circular[other] || gain <= farthest) continue;
+                    // How much of both a walk follows that changes there: up to a constant.
+                    const bool on_there = forward != s.turned; // the direction on the other contig
+                    auto followed = [&](const Meeting& q) {
+                        const Part a{q.a0, q.a1}, b{q.b0, q.b1}, &here = is_a ? a : b, &there = is_a ? b : a;
+                        return (forward ? here.second : -here.first) - (on_there ? there.first : -there.second);
+                    };
                     ahead.clear();
-                    for (const Meeting& q : s.places) if (forward ? (is_a ? q.i : q.j) > entered : (is_a ? q.i : q.j) < entered) ahead.push_back(&q);
+                    int64_t most = INT64_MIN;
+                    for (const Meeting& q : s.places) if (forward ? (is_a ? q.i : q.j) > entered : (is_a ? q.i : q.j) < entered) { ahead.push_back(&q); most = std::max(most, followed(q)); }
                     if (ahead.empty()) continue;
+                    std::erase_if(ahead, [&](const Meeting* q) { return followed(*q) + worth_a_join < most; }); // it would leave out what only one of them has
                     farthest = gain;
                     way = &s;
                     over = ahead[ahead.size() / 2]; // as far as possible from the ends of both

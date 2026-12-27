@@ -4,6 +4,7 @@
 #include "carina/carina_ext_store.hpp"
 #include "carina/v10/types.hpp"
 #include "carina/v10/origin.hpp"
+#include "carina/v10/contact_information.hpp"
 #include "carina/v10/phase_solver.hpp"
 #include "carina/v10/copy_flow.hpp"
 #include "carina/v10/primary_walks.hpp"
@@ -63,6 +64,7 @@ struct UGraphEdge {
     int32_t to = 0;      // oriented unitig: 2 * uid + strand
     int32_t ovl_rle = 0; // HPC overlap length
     float places = 0.0f; // how often the shared sequence occurs in the reads
+    float unlike = 0.0f; // what the differences say against a join (nats)
     int32_t edits = 0;   // changes inside this overlap, after correction
 };
 
@@ -74,6 +76,7 @@ struct RawEdge {
     float score = 0.0f;
     uint8_t trans = 0u;
     float places = 0.0f;
+    float unlike = 0.0f;
     int32_t edits = 0;
 };
 
@@ -90,8 +93,6 @@ struct UnitigNode {
     float phased_frac = 0.0f;
     int32_t est_bp = 0;
     int64_t sum_read_bp = 0;
-    int32_t read_trio1 = 0;
-    int32_t read_trio2 = 0;
     int32_t pre_trio1 = 0;
     int32_t pre_trio2 = 0;
     int32_t seq_trio1 = 0;
@@ -162,6 +163,7 @@ struct StringGraphEngine {
     std::vector<uint8_t> bp_comp_rooted;
 
     std::vector<UnitigPairVote> mapped_hic;
+    std::vector<UnitigPairVote> mapped_hic_raw;
     std::vector<RemappedBridgeVote> mapped_ul;
     std::vector<std::pair<int32_t, size_t>> ul_at; // votes by the hub they pass; without one by ~unitig, for either way
 
@@ -210,7 +212,7 @@ struct StringGraphEngine {
         const bool has_tot = (ovl.tot_depth.size() == N);
         const bool has_kloc = (ovl.k_loc.size() == N);
         double dsum = 0.0, tsum = 0.0, csum = 0.0, msum = 0.0;
-        int ph = 0, rt1 = 0, rt2 = 0;
+        int ph = 0;
         int64_t pt1 = 0, pt2 = 0, sbp = 0;
         const uint32_t g0 = local2global[(size_t)(U.onodes[0] >> 1)];
         int64_t est = (int64_t)store.meta[g0].len;
@@ -223,8 +225,6 @@ struct StringGraphEngine {
             csum += has_compat ? (double)ovl.compat_depth[gid] : hd;
             if (has_mocc) msum += std::log(std::max(1.0, (double)ovl.med_kmer_occ[gid]));
             if (has_kloc && ovl.k_loc[gid] >= 2u) ++ph;
-            if (store.meta[gid].trio_hap == 1u) ++rt1;
-            else if (store.meta[gid].trio_hap == 2u) ++rt2;
             if (trio.active) {
                 pt1 += nc_trio1[(size_t)lid];
                 pt2 += nc_trio2[(size_t)lid];
@@ -244,34 +244,8 @@ struct StringGraphEngine {
         U.phased_frac = (float)((double)ph * inv_n);
         U.est_bp = (int32_t)std::min<int64_t>(est, 2000000000LL);
         U.sum_read_bp = sbp;
-        U.read_trio1 = U.duplicated ? 0 : rt1;
-        U.read_trio2 = U.duplicated ? 0 : rt2;
         U.pre_trio1 = U.duplicated ? 0 : (int32_t)std::min<int64_t>(pt1, 1000000000LL);
         U.pre_trio2 = U.duplicated ? 0 : (int32_t)std::min<int64_t>(pt2, 1000000000LL);
-    }
-
-    std::pair<int, int> interior_trio_reads(int32_t uid) const noexcept {
-        const auto& U = unitigs[(size_t)uid];
-        if (U.duplicated) return {0, 0};
-        int i1 = U.read_trio1, i2 = U.read_trio2;
-        if (U.onodes.size() >= 3) {
-            const uint8_t tf = store.meta[local2global[(size_t)(U.onodes.front() >> 1)]].trio_hap;
-            const uint8_t tb = store.meta[local2global[(size_t)(U.onodes.back() >> 1)]].trio_hap;
-            if (tf == 1u) --i1; else if (tf == 2u) --i2;
-            if (tb == 1u) --i1; else if (tb == 2u) --i2;
-        }
-        return {std::max(0, i1), std::max(0, i2)};
-    }
-
-    bool has_phased_interior(int32_t uid) const noexcept {
-        if (!trio.active) return false;
-        const auto& U = unitigs[(size_t)uid];
-        if (U.duplicated) return false;
-        if (use_seq_trio && U.has_seq_trio) {
-            return std::abs(unitig_trio_llr(uid)) >= strong_trio_llr_threshold();
-        }
-        auto [i1, i2] = interior_trio_reads(uid);
-        return std::abs(signed_binomial_llr((double)i1, (double)i2)) >= strong_trio_llr_threshold();
     }
 
     std::pair<double, double> eff_trio_counts(int32_t uid) const noexcept {
@@ -316,17 +290,18 @@ struct StringGraphEngine {
     }
 
     // Self-loops `a == b` are allowed (circles close in compact_chains), hairpins `a == (b ^ 1)` are not.
-    void add_u_edge(int32_t a, int32_t b, int32_t ovl_rle, float places = 0.0f, int32_t edits = 0) {
+    void add_u_edge(int32_t a, int32_t b, int32_t ovl_rle, float places = 0.0f, float unlike = 0.0f, int32_t edits = 0) {
         if (a < 0 || b < 0 || a == (b ^ 1)) return;
-        auto ins = [places, edits](std::vector<UGraphEdge>& vec, int32_t dst, int32_t ov) {
+        auto ins = [places, unlike, edits](std::vector<UGraphEdge>& vec, int32_t dst, int32_t ov) {
             for (auto& e : vec) {
                 if (e.to != dst) continue;
                 if (e.ovl_rle < ov || (e.ovl_rle == ov && edits < e.edits)) e.edits = edits;
                 e.ovl_rle = std::max(e.ovl_rle, ov);
                 e.places = std::min(e.places, places);
+                e.unlike = std::min(e.unlike, unlike);
                 return;
             }
-            vec.push_back({dst, ov, places, edits});
+            vec.push_back({dst, ov, places, unlike, edits});
             std::sort(vec.begin(), vec.end(), [](const UGraphEdge& x, const UGraphEdge& y) {
                 if (x.to != y.to) return x.to < y.to;
                 return x.ovl_rle > y.ovl_rle;
@@ -441,11 +416,11 @@ struct StringGraphEngine {
         for (const auto& e : e1) remove_u_edge(2 * uid + 1, e.to);
         for (const auto& e : e0) {
             const int32_t dst = ((e.to >> 1) == uid) ? (e.to ^ 1) : e.to;
-            add_u_edge(2 * uid + 1, dst, e.ovl_rle, e.places, e.edits);
+            add_u_edge(2 * uid + 1, dst, e.ovl_rle, e.places, e.unlike, e.edits);
         }
         for (const auto& e : e1) {
             const int32_t dst = ((e.to >> 1) == uid) ? (e.to ^ 1) : e.to;
-            add_u_edge(2 * uid, dst, e.ovl_rle, e.places, e.edits);
+            add_u_edge(2 * uid, dst, e.ovl_rle, e.places, e.unlike, e.edits);
         }
     }
 
@@ -471,7 +446,6 @@ struct StringGraphEngine {
         cu.mean_compat *= share;
         cu.found *= (double)share;
         cu.expected *= (double)share;
-        cu.read_trio1 = cu.read_trio2 = 0;
         cu.pre_trio1 = cu.pre_trio2 = 0;
         cu.seq_trio1 = cu.seq_trio2 = 0;
         cu.has_seq_trio = true;
@@ -487,7 +461,6 @@ struct StringGraphEngine {
         orig.mean_compat *= 1.0f - share;
         orig.found -= cu.found;
         orig.expected -= cu.expected;
-        orig.read_trio1 = orig.read_trio2 = 0;
         orig.pre_trio1 = orig.pre_trio2 = 0;
         orig.seq_trio1 = orig.seq_trio2 = 0;
         orig.has_seq_trio = true;
@@ -566,8 +539,6 @@ struct StringGraphEngine {
                     A.expected += B.expected;
                     if ((nxt & 1) == 0) A.contigs.insert(A.contigs.end(), B.contigs.begin(), B.contigs.end());
                     else for (size_t k = B.contigs.size(); k-- > 0; ) A.contigs.push_back(B.contigs[k] ^ 1);
-                    A.read_trio1 += B.read_trio1;
-                    A.read_trio2 += B.read_trio2;
                     A.pre_trio1 = (int32_t)std::min<int64_t>((int64_t)A.pre_trio1 + B.pre_trio1, 1000000000LL);
                     A.pre_trio2 = (int32_t)std::min<int64_t>((int64_t)A.pre_trio2 + B.pre_trio2, 1000000000LL);
                     if (A.has_seq_trio && B.has_seq_trio) {
@@ -583,7 +554,7 @@ struct StringGraphEngine {
                     for (const auto& e : nxt_outs) {
                         remove_u_edge(nxt, e.to);
                         int32_t dst = (e.to == (nxt ^ 1)) ? (ou ^ 1) : e.to;
-                        add_u_edge(ou, dst, e.ovl_rle, e.places, e.edits);
+                        add_u_edge(ou, dst, e.ovl_rle, e.places, e.unlike, e.edits);
                     }
                     unitigs[(size_t)nuid].alive = false;
                     alive_u[(size_t)nuid] = 0u;
@@ -598,14 +569,14 @@ struct StringGraphEngine {
 
     // Build initial unitig graph from OvlGraph via parallel exact Myers transitive reduction.
     bool build_initial_graph(AssemblyOutput& out) {
-        if (N == 0 || ovl.is_contained.size() != N || ovl.is_chimeric.size() != N) return false;
+        if (N == 0 || ovl.is_contained.size() != N) return false;
         global2local.assign(N, -1);
         local2global.reserve(N / 4 + 64);
         uint64_t sum_raw = 0, sum_rle = 0;
         for (uint32_t u = 0; u < N; ++u) {
             sum_raw += store.meta[u].len;
             sum_rle += store.meta[u].rle_len;
-            if (!ovl.is_contained[u] && !ovl.is_chimeric[u] && store.meta[u].rle_len >= 250u) {
+            if (!ovl.is_contained[u] && store.meta[u].rle_len >= 250u) {
                 global2local[u] = (int32_t)local2global.size();
                 local2global.push_back(u);
             }
@@ -646,10 +617,10 @@ struct StringGraphEngine {
 
         V = 2 * M;
         std::vector<std::vector<RawEdge>> adj((size_t)V);
-        auto add_bidir = [&](int32_t a, int32_t b, int32_t ex_f, int32_t sh_f, int32_t ov, float sc, float places, int32_t edits) {
+        auto add_bidir = [&](int32_t a, int32_t b, int32_t ex_f, int32_t sh_f, int32_t ov, float sc, float places, float unlike, int32_t edits) {
             if (a == b || a == (b ^ 1) || ex_f <= 0 || sh_f <= 0) return;
-            adj[(size_t)a].push_back({b, ex_f, sh_f, ov, sc, 0u, places, edits});
-            adj[(size_t)(b ^ 1)].push_back({a ^ 1, sh_f, ex_f, ov, sc, 0u, places, edits});
+            adj[(size_t)a].push_back({b, ex_f, sh_f, ov, sc, 0u, places, unlike, edits});
+            adj[(size_t)(b ^ 1)].push_back({a ^ 1, sh_f, ex_f, ov, sc, 0u, places, unlike, edits});
             out.n_dovetail_edges++;
         };
 
@@ -663,10 +634,10 @@ struct StringGraphEngine {
             const int32_t ov = ((co.u_end - co.u_beg) + (co.v_end - co.v_beg)) / 2;
             if (co.u_suffix()) {
                 add_bidir(2 * lu, 2 * lv + (co.rc() ? 1 : 0),
-                          (Lv - co.v_end) - (Lu - co.u_end), co.u_beg - co.v_beg, ov, co.score, co.places, co.n_diff);
+                          (Lv - co.v_end) - (Lu - co.u_end), co.u_beg - co.v_beg, ov, co.score, co.places, co.unlike, co.n_sub + co.n_gap);
             } else {
                 add_bidir(2 * lv + (co.rc() ? 1 : 0), 2 * lu,
-                          (Lu - co.u_end) - (Lv - co.v_end), co.v_beg - co.u_beg, ov, co.score, co.places, co.n_diff);
+                          (Lu - co.u_end) - (Lv - co.v_end), co.v_beg - co.u_beg, ov, co.score, co.places, co.unlike, co.n_sub + co.n_gap);
             }
         }
 
@@ -781,31 +752,7 @@ struct StringGraphEngine {
 
         possible.clear();
         for(int32_t x=0;x<V;++x) for(const auto& e:irred[x]) if (x<(e.to^1))
-            possible.push_back({{x,e.to^1},e.ovl,e.edits,e.places});
-        // Gentle twin-symmetric dominated-chord pruning (drops arcs shorter than 1/2
-        // of both endpoints' longest irreducible overlap; preserves diploid forks).
-        for (int iter = 0; iter < 2; ++iter) {
-            std::vector<int32_t> best_out((size_t)V, 0), odeg((size_t)V, 0);
-            for (int32_t x = 0; x < V; ++x) {
-                odeg[(size_t)x] = (int32_t)irred[(size_t)x].size();
-                for (const auto& e : irred[(size_t)x]) best_out[(size_t)x] = std::max(best_out[(size_t)x], e.ovl);
-            }
-            uint64_t n_pruned = 0;
-            std::vector<std::vector<RawEdge>> next_irred((size_t)V);
-            #pragma omp parallel for num_threads(n_threads) reduction(+:n_pruned) schedule(dynamic, 1024)
-            for (int32_t x = 0; x < V; ++x) {
-                for (const auto& e : irred[(size_t)x]) {
-                    const int32_t y = e.to;
-                    const bool dom = (odeg[(size_t)x] >= 2 && odeg[(size_t)(y ^ 1)] >= 2 &&
-                                      e.ovl * 2 < std::min(best_out[(size_t)x], best_out[(size_t)(y ^ 1)]));
-                    if (!dom) next_irred[(size_t)x].push_back(e);
-                    else ++n_pruned;
-                }
-            }
-            irred.swap(next_irred);
-            if (n_pruned == 0) break;
-        }
-
+            possible.push_back({{x,e.to^1},e.ovl,e.edits,e.places,e.unlike});
         for (int32_t x = 0; x < V; ++x) out.n_irred_edges += irred[(size_t)x].size();
         out.n_irred_edges /= 2;
 
@@ -888,11 +835,11 @@ struct StringGraphEngine {
             const int32_t tr = unitigs[(size_t)uid].onodes.front() ^ 1;
             for (const auto& e : irred[(size_t)tf]) {
                 int32_t dst = end_to_ou[(size_t)e.to];
-                if (dst >= 0) add_u_edge(2 * uid, dst, e.ovl, e.places, e.edits);
+                if (dst >= 0) add_u_edge(2 * uid, dst, e.ovl, e.places, e.unlike, e.edits);
             }
             for (const auto& e : irred[(size_t)tr]) {
                 int32_t dst = end_to_ou[(size_t)e.to];
-                if (dst >= 0) add_u_edge(2 * uid + 1, dst, e.ovl, e.places, e.edits);
+                if (dst >= 0) add_u_edge(2 * uid + 1, dst, e.ovl, e.places, e.unlike, e.edits);
             }
         }
         irred.clear(); irred.shrink_to_fit();
@@ -1312,6 +1259,7 @@ struct StringGraphEngine {
                     uv.read_ids.push_back(local2global[(size_t)(nd >> 1)]);
                     uv.read_rc.push_back((uint8_t)(nd & 1));
                 }
+                uv.est_bp = U.est_bp;
                 uv.mean_depth = U.mean_compat;
                 uv.mean_mocc = U.mean_mocc;
                 uv.copy_class = U.copy_class;
@@ -1347,6 +1295,13 @@ struct StringGraphEngine {
             if (ua > ub) std::swap(ua, ub);
             mapped_hic.push_back({ua, ub, hc.weight, hc.support});
         }
+        mapped_hic_raw.clear();
+        const auto& raw_src = merged_ev.hic_raw_contacts.empty() ? merged_ev.hic_contacts : merged_ev.hic_raw_contacts;
+        mapped_hic_raw.reserve(raw_src.size());
+        for (const auto& hc : raw_src) {
+            if (hc.u < 0 || hc.v < 0 || hc.u >= nv || hc.v >= nv || hc.u == hc.v || hc.support == 0) continue;
+            mapped_hic_raw.push_back({vid2uid[(size_t)hc.u], vid2uid[(size_t)hc.v], hc.weight, hc.support});
+        }
         mapped_ul.clear();
         mapped_ul.reserve(merged_ev.ul_paths.size());
         for (const auto& bv : merged_ev.ul_paths) {
@@ -1374,9 +1329,18 @@ struct StringGraphEngine {
         }
         hapmer_nats = std::log(all / wrong - 1.0);
     }
-    double parent_nats(int32_t uid) const noexcept { // evidence for paternal over maternal
+    // Evidence (nats) for a paternal walk through a unitig over a maternal one. For the unlikely one to pass its markers would have to be
+    // wrong, or all reads of that parent would have to be missed, as if every marked one had come from the other of two walks by chance.
+    // Where one walk passes it is the one that the reads are from.
+    double parent_nats(int32_t uid) const noexcept {
         const auto [c1, c2] = eff_trio_counts(uid);
-        return hapmer_nats * (c1 - c2);
+        const double markers = hapmer_nats * (c1 - c2);
+        const auto& U = unitigs[(size_t)uid];
+        if (markers == 0.0 || U.copies == 1) return markers;
+        int32_t marked = 0;
+        for (int32_t nd : U.onodes) marked += markers > 0.0 ? nc_trio1[(size_t)(nd >> 1)] > nc_trio2[(size_t)(nd >> 1)] : nc_trio2[(size_t)(nd >> 1)] > nc_trio1[(size_t)(nd >> 1)];
+        const double a = std::abs(markers), b = std::log(2.0) * (double)marked;
+        return std::copysign(std::max(0.0, std::min(a, b) - std::log1p(std::exp(-std::abs(a - b)))), markers);
     }
     static double ln_cosh(double x) noexcept { return std::abs(x) + std::log1p(std::exp(-2.0 * std::abs(x))) - std::log(2.0); }
     // A walk never changes haplotype, and which one it follows is not known beforehand. Cost (nats) of a walk through a
@@ -1385,7 +1349,7 @@ struct StringGraphEngine {
         const double x = 0.5 * parent_nats(uid);
         return std::abs(x) - ln_cosh(x);
     }
-    // Cost of one walk through both unitigs, over that of two unrelated ones. It has no upper bound.
+    // Cost of one walk through both unitigs, over that of two unrelated ones.
     double parent_conflict(int32_t a, int32_t b) const noexcept {
         const double x = 0.5 * parent_nats(a), y = 0.5 * parent_nats(b);
         return ln_cosh(x) + ln_cosh(y) - ln_cosh(x + y);
@@ -1404,51 +1368,37 @@ struct StringGraphEngine {
         double sum_len = 0.0;
         auto count = [&](uint32_t r, double sign) { sum_len += sign * (double)store.meta[r].rle_len; return sign; };
         double n_reads = 0.0;
-        for (uint32_t r = 0; r < N; ++r) if (!ovl.is_chimeric[r]) n_reads += count(r, 1.0);
+        for (uint32_t r = 0; r < N; ++r) n_reads += count(r, 1.0);
         for (int32_t uid = 0; uid < nu; ++uid) if (unitigs[(size_t)uid].alive && alone(uid)) n_reads += count(local2global[(size_t)(unitigs[(size_t)uid].onodes[0] >> 1)], -1.0);
         in.n_reads = (uint64_t)n_reads;
         const double mean_len = mean_read_rle = in.read_length = std::max(1.0, sum_len / std::max(1.0, n_reads));
         std::vector<int32_t> unit((size_t)nu, -1), unit_of_read(N, -1);
+        std::vector<std::pair<int32_t, bool>> at((size_t)N); // where on its unitig a read begins, and is it turned?
         for (int32_t uid = 0; uid < nu; ++uid) {
             const auto& U = unitigs[(size_t)uid];
             if (!U.alive || U.onodes.empty() || alone(uid)) continue;
             unit[(size_t)uid] = (int32_t)uid_of.size();
             uid_of.push_back(uid);
             int64_t rle = 0;
-            for (int32_t nd : U.onodes) {
-                const uint32_t r = local2global[(size_t)(nd >> 1)];
-                rle += (int64_t)store.meta[r].rle_len;
+            for (size_t i = 0; i < U.onodes.size(); ++i) {
+                const uint32_t r = local2global[(size_t)(U.onodes[i] >> 1)];
+                if (i > 0) rle -= (int64_t)U.ovls[i - 1];
                 unit_of_read[r] = unit[(size_t)uid];
+                at[r] = {(int32_t)rle, (U.onodes[i] & 1) != 0};
+                rle += (int64_t)store.meta[r].rle_len;
             }
-            for (int32_t o : U.ovls) rle -= (int64_t)o;
             in.units.push_back({(double)rle / mean_len, (double)U.mean_tot_depth, (int32_t)U.onodes.size(), parent_label(uid), differing_sites(uid)});
         }
         for (size_t i = 0; i < 2 * uid_of.size(); ++i) {
             const auto r = shortened(end_node(2 * uid_of[i >> 1] + (int32_t)(i & 1)));
             for (const ListedShare* x = r.first; x != r.second; ++x) in.listed.push_back({(int32_t)i, (double)x->from / mean_len, (double)x->to / mean_len, (double)x->share});
         }
-        // How often is an accepted dovetail this imperfect? All observed
-        // rates, including the edge itself and ties, enter the empirical tail.
-        // A perfect overlap costs no evidence. A rare residual matters most
-        // when another path can explain the same read ends.
-        std::vector<double> rates;
-        for (const auto& e : ovl.dovetails) {
-            const int32_t n = (e.u_end - e.u_beg + e.v_end - e.v_beg) / 2;
-            if (n > 0) rates.push_back((double)e.n_diff / (double)n);
-        }
-        std::sort(rates.begin(), rates.end());
-        auto residual = [&](int32_t n, int32_t k) {
-            if (n <= 0 || k <= 0) return 0.0;
-            const auto begin = std::lower_bound(rates.begin(), rates.end(), (double)k / (double)n);
-            return std::log((double)rates.size() / (double)(rates.end() - begin));
-        };
-        auto add_edge = [&](int32_t a, int32_t b, int32_t o, float places, int32_t edits) {
+        auto add_edge = [&](int32_t a, int32_t b, int32_t o, float places, float unlike) {
             CopyFlowEdge q;
             q.a = 2 * unit[(size_t)(a >> 1)] + (a & 1);
             q.b = 2 * unit[(size_t)(b >> 1)] + (b & 1);
             q.overlap = (double)o / mean_len;
-            q.conflict = parent_conflict(a >> 1, b >> 1);
-            in.residuals.push_back(residual(o, edits));
+            q.conflict = parent_conflict(a >> 1, b >> 1) + (double)unlike;
             const uint64_t x = (uint64_t)end_node(a), y = (uint64_t)(end_node(b ^ 1) ^ 1);
             q.tie = std::min(carina::splitmix64((x << 32) | y), carina::splitmix64(((y ^ 1ULL) << 32) | (x ^ 1ULL)));
             in.edges.push_back(q);
@@ -1456,37 +1406,40 @@ struct StringGraphEngine {
         };
         for (int32_t a = 0; a < 2 * nu; ++a) {
             if (unit[(size_t)(a >> 1)] < 0) continue;
-            for (const auto& e : u_adj[(size_t)a]) if (a <= (e.to ^ 1)) add_edge(a, e.to, e.ovl_rle, e.places, e.edits);
-            if ((a & 1) == 0 && unitigs[(size_t)(a >> 1)].is_circular) add_edge(a, a, unitigs[(size_t)(a >> 1)].wrap_ovl, 0.0f, 0);
+            for (const auto& e : u_adj[(size_t)a]) if (a <= (e.to ^ 1)) add_edge(a, e.to, e.ovl_rle, e.places, e.unlike);
+            if ((a & 1) == 0 && unitigs[(size_t)(a >> 1)].is_circular) add_edge(a, a, unitigs[(size_t)(a >> 1)].wrap_ovl, 0.0f, 0.0f);
         }
-        // Contained reads, grouped by the set of unitigs that hold one of their containers.
-        std::vector<int32_t> pool;
+        // Contained reads, grouped by the set of unitigs that hold them. In whose own part do they lie?
+        std::vector<double> half(2 * uid_of.size(), 0.0);
+        for (const auto& e : in.edges) for (const int32_t v : {e.a, e.b ^ 1}) half[(size_t)v] = std::max(half[(size_t)v], 0.5 * e.overlap * mean_len);
+        struct Holder { int32_t unit; bool stands_in; };
+        auto holder = [&](uint32_t container, int32_t middle) {
+            const int32_t u = unit_of_read[container], on = at[container].first + (at[container].second ? (int32_t)store.meta[container].rle_len - middle : middle);
+            return Holder{u, (double)on < half[2 * (size_t)u + 1] || in.units[(size_t)u].length * mean_len - (double)on < half[2 * (size_t)u]};
+        };
+        auto less = [](const Holder& a, const Holder& b) { return std::tie(a.stands_in, a.unit) < std::tie(b.stands_in, b.unit); };
+        std::vector<Holder> pool;
         std::vector<std::pair<uint32_t, uint32_t>> sets;
         const auto& cont = ovl.containers;
         for (size_t k = 0; k < cont.size(); ) {
-            const uint32_t r = cont[k][0], beg = (uint32_t)pool.size();
-            for (; k < cont.size() && cont[k][0] == r; ++k) {
-                const int32_t u = unit_of_read[cont[k][1]];
-                if (u >= 0) pool.push_back(u);
-            }
-            if (ovl.is_chimeric[r] || !ovl.is_contained[r]) { pool.resize(beg); continue; }
-            if (pool.size() == beg) { // all its containers are contained themselves (never in each other)
-                uint32_t p = r;
-                while (p < N && unit_of_read[p] < 0) p = ovl.cont_parent[p].parent;
-                if (p < N) pool.push_back(unit_of_read[p]); else continue;
-            }
-            std::sort(pool.begin() + beg, pool.end());
-            pool.erase(std::unique(pool.begin() + beg, pool.end()), pool.end());
+            const uint32_t r = cont[k].read, beg = (uint32_t)pool.size();
+            for (; k < cont.size() && cont[k].read == r; ++k) if (unit_of_read[cont[k].in] >= 0) pool.push_back(holder(cont[k].in, (int32_t)cont[k].middle));
+            if (!ovl.is_contained[r]) { pool.resize(beg); continue; }
+            if (pool.size() == beg) continue;
+            // A unitig may hold it twice.
+            std::sort(pool.begin() + beg, pool.end(), [](const Holder& a, const Holder& b) { return std::tie(a.unit, a.stands_in) < std::tie(b.unit, b.stands_in); });
+            pool.erase(std::unique(pool.begin() + beg, pool.end(), [](const Holder& a, const Holder& b) { return a.unit == b.unit; }), pool.end());
+            std::sort(pool.begin() + beg, pool.end(), less);
             sets.push_back({beg, (uint32_t)pool.size()});
         }
         auto order = [&](const std::pair<uint32_t, uint32_t>& a, const std::pair<uint32_t, uint32_t>& b) {
-            return std::lexicographical_compare(pool.begin() + a.first, pool.begin() + a.second, pool.begin() + b.first, pool.begin() + b.second);
+            return std::lexicographical_compare(pool.begin() + a.first, pool.begin() + a.second, pool.begin() + b.first, pool.begin() + b.second, less);
         };
         std::sort(sets.begin(), sets.end(), order);
         for (size_t k = 0; k < sets.size(); ) {
             ReadClass c;
             c.beg = (uint32_t)in.members.size();
-            in.members.insert(in.members.end(), pool.begin() + sets[k].first, pool.begin() + sets[k].second);
+            for (uint32_t i = sets[k].first; i < sets[k].second; ++i) { in.members.push_back(pool[i].unit); c.n_own += !pool[i].stands_in; }
             c.end = (uint32_t)in.members.size();
             const size_t first = k;
             while (k < sets.size() && !order(sets[first], sets[k])) { ++c.n_reads; ++k; }
@@ -1579,10 +1532,119 @@ struct StringGraphEngine {
         }
     }
 
+    // A molecule that is there many times (a plasmid, a mitochondrion) can have versions. Then the graph has several ways, although
+    // most copies are alike. Where fewer walks can leave a round than enter it, at least one goes all the way round, however the
+    // walks are paired. Such a round is a circle of its own if all that hangs together with it is made of the same sequence; beside
+    // something else it may as well be a part of that in tandem (see part_of_chromosome). As many walks as pass its least used
+    // overlap make the circle, the others stay where they are.
+    int take_out_rounds(const CopyFlowInput& in, const CopyFlowSolution& sol, const std::vector<int32_t>& uid_of) {
+        const auto& x = sol.walks.copies;
+        const auto& flow = sol.walks.flow;
+        const size_t exits = 2 * uid_of.size();
+        std::vector<std::vector<std::pair<int32_t, size_t>>> ways(exits); // used overlaps of every exit: the oriented unitig that follows, the overlap
+        for (size_t k = 0; k < flow.size(); ++k) if (flow[k] > 0) {
+            ways[(size_t)in.edges[k].a].push_back({in.edges[k].b, k});
+            if (in.edges[k].a != (in.edges[k].b ^ 1)) ways[(size_t)(in.edges[k].b ^ 1)].push_back({in.edges[k].a ^ 1, k});
+        }
+        auto main_way = [&](int32_t v) { // the one that more walks take than any other
+            const std::pair<int32_t, size_t>* best = nullptr;
+            bool tie = false;
+            for (const auto& w : ways[(size_t)v]) {
+                if (best && flow[w.second] == flow[best->second]) tie = true;
+                if (!best || flow[w.second] > flow[best->second]) { best = &w; tie = false; }
+            }
+            return best && !tie ? *best : std::make_pair(-1, (size_t)0);
+        };
+        std::vector<uint8_t> seen(uid_of.size(), 0u);
+        int found = 0;
+        for (int32_t u = 0; u < (int32_t)uid_of.size(); ++u) {
+            if (x[(size_t)u] < 3 || seen[(size_t)u]) continue;
+            std::vector<std::pair<int32_t, size_t>> round; // oriented unitigs, each with the overlap that leads on
+            bool closed = false;
+            for (int32_t v = 2 * u; ; ) {
+                const auto [next, k] = main_way(v);
+                if (next < 0 || main_way(next ^ 1).second != k || seen[(size_t)(v >> 1)]) break;
+                seen[(size_t)(v >> 1)] = 1u;
+                round.push_back({v, k});
+                if ((v = next) == 2 * u) { closed = true; break; }
+            }
+            if (!closed) continue;
+            int32_t walks = INT32_MAX, enter = 0, leave = 0; // walks in the circle; walks at the fullest place of the round, and those that leave it
+            for (const auto& [v, k] : round) {
+                walks = std::min(walks, flow[k]);
+                enter = std::max(enter, x[(size_t)(v >> 1)]);
+                leave += x[(size_t)(v >> 1)] - flow[k];
+            }
+            if (leave == 0 || leave >= enter || !(evidence_of_round(sol, uid_of, round, ways, enter, leave) > join_bar)) continue;
+            std::vector<int32_t> at, overlap;
+            for (const auto& [v, k] : round) at.push_back(2 * uid_of[(size_t)(v >> 1)] + (v & 1));
+            for (size_t i = 0; i < at.size(); ++i) for (const auto& e : u_adj[(size_t)at[i]]) if (e.to == at[(i + 1) % at.size()]) overlap.push_back(e.ovl_rle);
+            if (overlap.size() != at.size() || !made_of_the_same(round, ways, uid_of)) continue; // one of them was no join after all
+            for (size_t i = 0; i < at.size(); ++i) if (flow[round[i].second] == walks) remove_u_edge(at[i], at[(i + 1) % at.size()]);
+            for (size_t i = 0; i < at.size(); ++i) {
+                if (x[(size_t)(round[i].first >> 1)] > walks) { at[i] = 2 * duplicate_unitig(at[i] >> 1, walks) + (at[i] & 1); continue; }
+                for (int32_t v : {at[i], at[i] ^ 1}) { const auto others = u_adj[(size_t)v]; for (const auto& e : others) remove_u_edge(v, e.to); }
+            }
+            for (size_t i = 0; i < at.size(); ++i) add_u_edge(at[i], at[(i + 1) % at.size()], overlap[i]);
+            ++found;
+        }
+        return found;
+    }
+
+    // Evidence (nats) that not all walks leave a round: in the best solution `leave` do, of the `enter` that are there at its fullest
+    // place. For all to leave either more walks would have to end, or the reads on the ways out would have to be those of more
+    // copies, and the reads at the fullest place those of fewer.
+    double evidence_of_round(const CopyFlowSolution& sol, const std::vector<int32_t>& uid_of, const std::vector<std::pair<int32_t, size_t>>& round,
+                             const std::vector<std::vector<std::pair<int32_t, size_t>>>& ways, int32_t enter, int32_t leave) const {
+        ReadCount full, out;
+        for (const auto& [v, k] : round) {
+            const UnitigNode& U = unitigs[(size_t)uid_of[(size_t)(v >> 1)]];
+            if (U.copies == enter) { full.found += U.found; full.expected += U.expected; }
+            for (const auto& [w, e] : ways[(size_t)v]) if (e != k) {
+                const UnitigNode& W = unitigs[(size_t)uid_of[(size_t)(w >> 1)]];
+                const double share = (double)sol.walks.flow[e] / (double)W.copies;
+                out.found += share * W.found;
+                out.expected += share * W.expected;
+            }
+        }
+        const double ends = (double)(enter - leave) * join_bar, more = (double)enter / (double)leave;
+        if (!(out.expected > 0.0)) return ends;
+        const double part = (full.found + out.found) / (full.expected + more * out.expected); // the likeliest of what is at the fullest place now
+        const double reads = part > 0.0 ? full.expected * (part - 1.0) - full.found * std::log(part) + out.expected * (more * part - 1.0) - out.found * std::log(more * part) : 0.0;
+        return std::min(ends, reads);
+    }
+
+    // Is most of every read that hangs together with a round made of its sequence?
+    bool made_of_the_same(const std::vector<std::pair<int32_t, size_t>>& round, const std::vector<std::vector<std::pair<int32_t, size_t>>>& ways, const std::vector<int32_t>& uid_of) const {
+        const size_t K = std::max<size_t>(1, ovl.seed);
+        carina::RLESeq seq;
+        std::unordered_set<uint64_t> seeds;
+        auto each = [&](int32_t node, const auto& use) { // hashes of all seeds of a read, the same on both strands
+            store.decode_rle(local2global[(size_t)(node >> 1)], seq);
+            const std::string back = carina::revcomp_keep_n(seq.bases);
+            const auto hash = [&](const std::string& s, size_t at) { return (uint64_t)std::hash<std::string_view>{}(std::string_view(s).substr(at, K)); };
+            for (size_t i = 0; i + K <= seq.bases.size(); ++i) use(hash(seq.bases, i) + hash(back, back.size() - K - i));
+        };
+        std::vector<int32_t> queue;
+        std::vector<uint8_t> seen(uid_of.size(), 0u);
+        auto visit = [&](int32_t unit) { if (!seen[(size_t)unit]) { seen[(size_t)unit] = 1u; queue.push_back(unit); } };
+        for (const auto& [v, k] : round) visit(v >> 1);
+        for (int32_t unit : queue) for (int32_t node : unitigs[(size_t)uid_of[(size_t)unit]].onodes) each(node, [&](uint64_t h) { seeds.insert(h); });
+        for (size_t q = 0; q < queue.size(); ++q) {
+            if (q >= round.size()) for (int32_t node : unitigs[(size_t)uid_of[(size_t)queue[q]]].onodes) {
+                size_t all = 0, same = 0;
+                each(node, [&](uint64_t h) { ++all; same += seeds.count(h); });
+                if (2 * same < all) return false;
+            }
+            for (int32_t v : {2 * queue[q], 2 * queue[q] + 1}) for (const auto& [w, k] : ways[(size_t)v]) visit(w >> 1);
+        }
+        return true;
+    }
+
     // Physical read ends, before removal of dominated chords.  Every new
     // connection below must have been observed here, in the same orientation.
     using Ports = std::pair<int32_t, int32_t>;
-    struct Choice { Ports end; int32_t length, edits; float places; };
+    struct Choice { Ports end; int32_t length, edits; float places, unlike; };
     std::vector<Choice> possible;
     static Ports edge_key(int32_t a, int32_t b) { return std::minmax(a,b); }
 
@@ -1722,12 +1784,12 @@ struct StringGraphEngine {
         }
         auto reindex=[&](int32_t v){return (v&1)?v:2*last[v>>1];};
         for(int32_t x=0;x<2*n;++x)for(const auto& e:external[x]) if(x<=(e.to^1))
-            add_u_edge(reindex(x),reindex(e.to^1)^1,e.ovl_rle,e.places,e.edits);
+            add_u_edge(reindex(x),reindex(e.to^1)^1,e.ovl_rle,e.places,e.unlike,e.edits);
         for(const auto& e:add){
             auto [a,b]=e.end;
             if(port[a]<0 || port[b]<0 || end_node(port[a])!=a || end_node(port[b])!=b)
                 throw std::logic_error("cut end lost");
-            add_u_edge(port[a],port[b]^1,e.length,e.places,e.edits);
+            add_u_edge(port[a],port[b]^1,e.length,e.places,e.unlike,e.edits);
         }
         // Both cuts already have a physical continuation. Keep that
         // bijection at equality; do not let renumbering the pieces turn an
@@ -1758,19 +1820,8 @@ struct StringGraphEngine {
         learn_hapmer_error();
         std::vector<int32_t> uid_of;
         CopyFlowInput in = make_flow_input(uid_of);
-        CopyFlowSolution sol;
-        {
-            const CopyFlowModel counts(in, n_threads);
-            sol = counts.solve();
-        }
-        for (size_t i = 0; i < in.edges.size(); ++i) in.edges[i].conflict += in.residuals[i];
         const CopyFlowModel model(in, n_threads);
-        const auto prior = sol.walks.copies;
-        sol.walks = model.conditional_walks(sol);
-        for (size_t i = 0; i < prior.size(); ++i) {
-            if (std::max(prior[i], 1) != std::max(sol.walks.copies[i], 1))
-                throw std::logic_error("repeat mismatch");
-        }
+        const CopyFlowSolution sol = model.solve();
         join_bar = -std::log(sol.stop);
         flow_depth = out.est_1n_depth = sol.depth;
         locus_depth = sol.locus;
@@ -1796,6 +1847,7 @@ struct StringGraphEngine {
         for (size_t k = 0; k < keep.size(); ++k) if (shut[(size_t)in.edges[k].a] || shut[(size_t)(in.edges[k].b ^ 1)]) keep[k] = 0u;
         auto ou = [&](int32_t v) { return 2 * uid_of[(size_t)(v >> 1)] + (v & 1); };
         for (size_t k = 0; k < keep.size(); ++k) if (!keep[k]) remove_u_edge(ou(in.edges[k].a), ou(in.edges[k].b));
+        take_out_rounds(in, sol, uid_of);
         for (int32_t uid = 0; uid < n_units(); ++uid) {
             if (!unitigs[(size_t)uid].alive || unitigs[(size_t)uid].copies > 0) continue;
             ++out.n_unitigs_dropped;
@@ -1845,7 +1897,6 @@ struct StringGraphEngine {
     }
     // Evidence (nats) that a unitig lies at one locus: `depth` reads over it are those of one, and not of one more copy.
     double one_locus(int32_t uid, double depth) const { return walk_reads(uid) * (flow_depth - depth * std::log1p(flow_depth / locus_depth)); }
-    double one_locus(int32_t uid) const { return one_locus(uid, (double)unitigs[(size_t)uid].mean_tot_depth); }
     // The same where several walks pass, each with its own reads: also those that differ too much to be aligned need room.
     double one_locus_of(int32_t uid, int32_t passing) const { return one_locus(uid, std::max((double)unitigs[(size_t)uid].mean_tot_depth, flow_depth * (double)passing)); }
     bool room_for(int32_t passing) const { return (double)passing * std::log1p(flow_depth / locus_depth) < 1.0; } // else that is never positive
@@ -2092,7 +2143,36 @@ struct StringGraphEngine {
             const bool linked = ends.at(port[0]).anchor==ends.at(port[2]).anchor;
             return {sign,linked?std::min(x[0].support,x[2].support):-1.};
         }
+        std::pair<int,double> compare_fork(int32_t single_end, int32_t way0_end, int32_t way1_end) {
+            const auto is = ends.find(single_end), i0 = ends.find(way0_end), i1 = ends.find(way1_end);
+            if (is == ends.end() || i0 == ends.end() || i1 == ends.end()) return {0, 0.0};
+            const Label xs = placed(is->second), x0 = placed(i0->second), x1 = placed(i1->second);
+            if (x0.anchor != x1.anchor || x0.sign != -x1.sign || xs.anchor != x0.anchor) return {0, 0.0};
+            return {xs.sign * x0.sign, std::min({xs.support, x0.support, x1.support})};
+        }
     };
+
+    std::vector<std::pair<int32_t, int32_t>> reciprocal_repulsive_1n_sisters() const {
+        const int32_t nu = n_units();
+        std::vector<int32_t> best_m((size_t)nu, -1);
+        std::vector<double> best_w((size_t)nu, 0.0);
+        const double bar = std::max(1.0, join_bar);
+        for (const auto& e : j_graph.entries) {
+            if (e.u < 0 || e.v < 0 || e.u >= nu || e.v >= nu || e.u == e.v || -e.weight <= bar) continue;
+            const auto& U = unitigs[(size_t)e.u];
+            const auto& V = unitigs[(size_t)e.v];
+            if (!U.alive || !V.alive || U.copies != 1 || V.copies != 1) continue;
+            const double w = -e.weight;
+            if (w > best_w[(size_t)e.u]) { best_w[(size_t)e.u] = w; best_m[(size_t)e.u] = e.v; }
+            if (w > best_w[(size_t)e.v]) { best_w[(size_t)e.v] = w; best_m[(size_t)e.v] = e.u; }
+        }
+        std::vector<std::pair<int32_t, int32_t>> out;
+        for (int32_t u = 0; u < nu; ++u) {
+            const int32_t v = best_m[(size_t)u];
+            if (v > u && best_m[(size_t)v] == u) out.emplace_back(u, v);
+        }
+        return out;
+    }
 
     // Exits that share two distinct single-copy ways imply opposite signs.
     // Project each such component onto its one free orientation. On an odd
@@ -2140,6 +2220,10 @@ struct StringGraphEngine {
                 }
             }
         }
+        for (const auto& [su, sv] : reciprocal_repulsive_1n_sisters()) {
+            opposite[(size_t)su].push_back(sv);
+            opposite[(size_t)sv].push_back(su);
+        }
         std::vector<int8_t> phase(n);
         std::vector<size_t> index(n, n);
         std::vector<size_t> queue;
@@ -2170,7 +2254,9 @@ struct StringGraphEngine {
         std::vector<Exposure> degree(nc);
         std::map<origin::Pair,Exposure> input;
         for (const auto& e : mapped_hic) {
-            size_t u=e.u, v=e.v;
+            const int32_t ru = uf.find(e.u), rv = uf.find(e.v);
+            if (ru < 0 || rv < 0 || ru == rv || (size_t)ru >= n || (size_t)rv >= n) continue;
+            size_t u = (size_t)ru, v = (size_t)rv;
             if (!phase[u] || !phase[v] || index[u]==index[v]) continue;
             auto& z = input[std::minmax(index[u],index[v])];
             z.sum += e.weight; z.net += phase[u]*phase[v]*(double)e.weight;
@@ -2207,7 +2293,111 @@ struct StringGraphEngine {
         return orientation;
     }
 
-    int settle_junctions(AssemblyOutput& out, ContactOrder& orientation) {
+    // Does what is beyond this exit of a unitig go on? If it ends there: how long is the unitig?
+    std::pair<bool, int64_t> goes_on(int32_t exit) const { return {!u_adj[(size_t)exit].empty(), unitigs[(size_t)(exit >> 1)].est_bp}; }
+    // Where nothing tells which way in belongs to which way out, one choice is as likely as the other. Then those that go on farther are
+    // taken to be one walk, and what ends on either side is left to itself: else both walks would be broken here.
+    bool crosswise_goes_on(const Junction& j) const {
+        for (const int32_t way : {j.in[0], j.in[1], j.ex[0], j.ex[1]}) if (way < 0) return false;
+        const auto in0 = goes_on(j.in[0] ^ 1), in1 = goes_on(j.in[1] ^ 1), ex0 = goes_on(j.ex[0]), ex1 = goes_on(j.ex[1]);
+        return in0 != in1 && ex0 != ex1 && (in0 < in1) != (ex0 < ex1);
+    }
+
+    bool rescore_hic_on_compacted_graph(ContactOrder& orientation) {
+        if (mapped_hic_raw.empty()) return false;
+        if (couplings_dirty) rebuild_couplings();
+        const int32_t nu = n_units();
+        std::vector<int32_t> uid2vid((size_t)nu, -1), vid2uid;
+        UnitigGraphView view;
+        view.est_1n_depth = out_est_1n_for_view();
+        for (int32_t uid = 0; uid < nu; ++uid) {
+            const auto& U = unitigs[(size_t)uid];
+            if (!U.alive) continue;
+            const int32_t vid = (int32_t)vid2uid.size();
+            uid2vid[(size_t)uid] = vid;
+            vid2uid.push_back(uid);
+            UnitigView uv;
+            uv.id = vid;
+            uv.est_bp = U.est_bp;
+            uv.mean_depth = U.mean_compat;
+            uv.mean_mocc = U.mean_mocc;
+            uv.copy_class = (U.copies == 1) ? CopyClass::ONE_N : (U.copies == 2) ? CopyClass::TWO_N : CopyClass::REPEAT;
+            uv.is_circular = U.is_circular;
+            view.unitigs.push_back(std::move(uv));
+        }
+        if (vid2uid.size() < 2) return false;
+        for (size_t vid = 0; vid < vid2uid.size(); ++vid) {
+            const int32_t uid = vid2uid[vid];
+            for (int dir = 0; dir < 2; ++dir) {
+                const int32_t ou = 2 * uid + dir;
+                for (const auto& e : u_adj[(size_t)ou]) {
+                    const int32_t du = e.to >> 1;
+                    if (du < 0 || du >= nu || uid2vid[(size_t)du] < 0) continue;
+                    view.links.push_back({2 * (int32_t)vid + dir, 2 * uid2vid[(size_t)du] + (e.to & 1), est_rle_to_bp(e.ovl_rle)});
+                }
+            }
+        }
+        std::sort(view.links.begin(), view.links.end(), [](const UnitigLink& a, const UnitigLink& b) {
+            return std::tie(a.from_ou, a.to_ou) < std::tie(b.from_ou, b.to_ou);
+        });
+        std::vector<std::pair<size_t, size_t>> sisters;
+        for (const auto& [su, sv] : reciprocal_repulsive_1n_sisters()) {
+            const int32_t vu = uid2vid[(size_t)su], vv = uid2vid[(size_t)sv];
+            if (vu >= 0 && vv >= 0) sisters.emplace_back((size_t)vu, (size_t)vv);
+        }
+        std::vector<std::pair<uint64_t, uint32_t>> raw_dir;
+        raw_dir.reserve(mapped_hic_raw.size());
+        for (const auto& hc : mapped_hic_raw) {
+            const int32_t ua = uf.find(hc.u), ub = uf.find(hc.v);
+            if (ua < 0 || ub < 0 || ua == ub || ua >= nu || ub >= nu) continue;
+            const int32_t va = uid2vid[(size_t)ua], vb = uid2vid[(size_t)ub];
+            if (va < 0 || vb < 0 || va == vb) continue;
+            raw_dir.emplace_back(((uint64_t)(uint32_t)va << 32) | (uint64_t)(uint32_t)vb, hc.support);
+        }
+        if (raw_dir.empty()) return false;
+        std::sort(raw_dir.begin(), raw_dir.end());
+        std::vector<UnitigPairVote> folded;
+        folded.reserve(raw_dir.size());
+        for (size_t i = 0, j = 0; i < raw_dir.size(); i = j) {
+            uint64_t sup = 0;
+            for (j = i; j < raw_dir.size() && raw_dir[j].first == raw_dir[i].first; ++j) sup += raw_dir[j].second;
+            folded.push_back({(int32_t)(raw_dir[i].first >> 32), (int32_t)(raw_dir[i].first & 0xFFFFFFFFULL), 0.0f,
+                              (uint32_t)std::min<uint64_t>(sup, std::numeric_limits<uint32_t>::max())});
+        }
+        std::vector<UnitigPairVote> scored;
+        contact::score(contact::Geometry(view, view.links, sisters), folded, &scored);
+        if (scored.empty()) return false;
+        std::map<std::pair<int32_t, int32_t>, std::pair<float, uint32_t>> merged;
+        for (const auto& hc : mapped_hic) {
+            int32_t ua = uf.find(hc.u), ub = uf.find(hc.v);
+            if (ua < 0 || ub < 0 || ua == ub) continue;
+            if (ua > ub) std::swap(ua, ub);
+            auto& cur = merged[{ua, ub}];
+            if (hc.weight > cur.first) cur = {hc.weight, hc.support};
+        }
+        bool gained = false;
+        for (const auto& hc : scored) {
+            int32_t ua = vid2uid[(size_t)hc.u], ub = vid2uid[(size_t)hc.v];
+            if (ua > ub) std::swap(ua, ub);
+            auto& cur = merged[{ua, ub}];
+            if (hc.weight > cur.first + 1e-4f) {
+                cur = {hc.weight, hc.support};
+                gained = true;
+            }
+        }
+        if (!gained) return false;
+        mapped_hic.clear();
+        mapped_hic.reserve(merged.size());
+        for (const auto& [uv, ws] : merged) mapped_hic.push_back({uv.first, uv.second, ws.first, ws.second});
+        couplings_dirty = true;
+        rebuild_couplings();
+        orientation = contact_orientation();
+        return true;
+    }
+
+    double out_est_1n_for_view() const noexcept { return flow_depth > 0.0 ? flow_depth : 15.0; }
+
+    int settle_junctions(AssemblyOutput& out, ContactOrder& orientation, bool sure_only = false) {
         std::vector<Junction> sure, loops, alleles;
         std::vector<Meeting> meetings; // parallel to alleles
         std::vector<std::array<int32_t, 2>> walks((size_t)M, {-1, -1});
@@ -2268,7 +2458,27 @@ struct StringGraphEngine {
             const bool in_ends = j.in[0] < 0 && j.in[1] < 0, ex_ends = j.ex[0] < 0 && j.ex[1] < 0;
             for (const auto& way : {j.in, j.ex}) for (int k = 0; k < 2; ++k) if (j.hub >= 0 && way[k] >= 0 && of_other_parent(j.hub, way[k] >> 1, in_ends || ex_ends)) return;
             const bool in_pairs = j.passages == 2;
-            if (in_pairs) j.lcis = order(j, centered_hic_delta(j));
+            if (in_pairs) {
+                double h_sig = centered_hic_delta(j);
+                if (!orientation.ends.empty()) {
+                    if ((j.in[0] >= 0) != (j.in[1] >= 0) && j.ex[0] >= 0 && j.ex[1] >= 0) {
+                        const int32_t ain = j.in[0] >= 0 ? j.in[0] : j.in[1];
+                        const auto [fs, fw] = orientation.compare_fork(end_node(ain), end_node(j.ex[0] ^ 1), end_node(j.ex[1] ^ 1));
+                        if (fs != 0 && fw > std::abs(h_sig)) {
+                            const int cis_sign = (j.in[0] >= 0) ? fs : -fs;
+                            h_sig = (double)cis_sign * fw;
+                        }
+                    } else if (j.in[0] >= 0 && j.in[1] >= 0 && (j.ex[0] >= 0) != (j.ex[1] >= 0)) {
+                        const int32_t aex = j.ex[0] >= 0 ? j.ex[0] : j.ex[1];
+                        const auto [fs, fw] = orientation.compare_fork(end_node(aex ^ 1), end_node(j.in[0]), end_node(j.in[1]));
+                        if (fs != 0 && fw > std::abs(h_sig)) {
+                            const int cis_sign = (j.ex[0] >= 0) ? fs : -fs;
+                            h_sig = (double)cis_sign * fw;
+                        }
+                    }
+                }
+                j.lcis = order(j, h_sig);
+            }
             // The only admissible matching outranks a preferred one
             // that needs a missing arc. Never treat feasibility as
             // confidence: the unsupported alternative is still unknown.
@@ -2352,6 +2562,7 @@ struct StringGraphEngine {
         size_t n_alleles = 0;
         for (size_t i = 0; i < alleles.size(); ++i) if (evidence[i] > join_bar) alleles[n_alleles++] = alleles[i];
         alleles.resize(n_alleles);
+        if (sure_only && !refining && sure.empty()) return 0;
         auto& todo = refining ? refinements : !sure.empty() ? sure : !loops.empty() ? loops : alleles;
         if (todo.empty()) return settle_many_haplotypes(out, walks);
         std::sort(todo.begin(), todo.end(), [](const Junction& p, const Junction& q) {
@@ -2372,7 +2583,7 @@ struct StringGraphEngine {
             const bool bijections = j.passages == 2 && j.in[0] >= 0 && j.in[1] >= 0 && j.ex[0] >= 0 && j.ex[1] >= 0
                 && can_pair(j, 0) && can_pair(j, 1);
             const double local = j.lcis;
-            int sw = local<0;
+            int sw = local < 0 || (local == 0.0 && bijections && crosswise_goes_on(j));
             if (bijections && !loop && !orientation.ends.empty()) {
                 const auto [sign,strength] = orientation.compare(
                     {end_node(j.in[0]), end_node(j.in[1]), end_node(j.ex[0]^1), end_node(j.ex[1]^1)}, sw ? -1 : 1);
@@ -2550,6 +2761,8 @@ struct StringGraphEngine {
                 plain = plain && c.from.size() == 1 && std::all_of(c.to.begin(), c.to.end(), [&](int32_t ou) { return copies(ou) == 1; });
             }
             p.guess = p.in.size() > 1 && p.ex.size() > 1;
+            std::stable_sort(p.in.begin(), p.in.end(), [&](const Way& a, const Way& b) { return goes_on(a.exit) > goes_on(b.exit); }); // see crosswise_goes_on
+            std::stable_sort(p.ex.begin(), p.ex.end(), [&](const Way& a, const Way& b) { return goes_on(a.exit) > goes_on(b.exit); });
             if (!known || p.in.size() + p.ex.size() < 2 || (p.in.size() == 1 && p.ex.size() == 1) || (p.guess && (plain || !room_for(U.copies)))) continue;
             add(std::move(p), U.copies);
         }
@@ -2626,16 +2839,29 @@ struct StringGraphEngine {
     }
 
     void settle_all_junctions(AssemblyOutput& out) {
-        // Freeze the evidence before the first merge. The orientation must
-        // exist for every caller, including graphs built directly in memory.
+        // Freeze initial evidence, then re-pool raw Hi-C contacts across compacted arm unitigs
+        // whenever a wave of confident (`sure`) junctions merges bubbles before any unphased join.
         auto orientation = contact_orientation();
         index_rivals();
+        bool merged_since_hic = false;
         while (true) {
             ++n_junction_rounds;
             if (couplings_dirty) rebuild_couplings();
-            if (settle_junctions(out, orientation) == 0) return;
+            int ops = 0;
+            if (!mapped_hic_raw.empty()) {
+                ops = settle_junctions(out, orientation, true);
+                if (ops == 0 && merged_since_hic) {
+                    merged_since_hic = false;
+                    if (rescore_hic_on_compacted_graph(orientation)) {
+                        ops = settle_junctions(out, orientation, true);
+                    }
+                }
+            }
+            if (ops == 0) ops = settle_junctions(out, orientation, false);
+            if (ops == 0) return;
             compact_chains();
             couplings_dirty = true;
+            merged_since_hic = true;
         }
     }
 
@@ -2683,8 +2909,7 @@ struct StringGraphEngine {
             c.length.push_back(chain.length);
             c.circular.push_back(chain.parts.size() == 1 && out.all_contigs[chain.parts[0].contig].is_circular ? 1u : 0u);
         }
-        // Which reads hold versions of the same sequence: those that contradict each other. With parents the reads of the two
-        // haplotypes are never compared, but each knows one of the other's at its place.
+        // Which reads hold versions of the same sequence: those that contradict each other.
         auto runs = [&](uint32_t r) { return (int32_t)store.meta[r].rle_len; };
         std::vector<std::pair<int32_t, ContigReads::Version>> versions;
         auto add = [&](uint32_t r, uint32_t other, ReadPlace place) {
@@ -2694,16 +2919,6 @@ struct StringGraphEngine {
             versions.push_back({y, {x, seen_from_other(place, runs(r), runs(other))}});
         };
         for (const auto& p : ovl.repulsive_pairs) add(p.lo, p.hi, p.hi_on_lo);
-        for (uint32_t r = 0; r < (uint32_t)ovl.other_version.size(); ++r) {
-            if (global2local[r] < 0) continue;
-            auto [other, place] = ovl.other_version[r];
-            while (other < N && ovl.is_contained[other]) { // the read it is contained in stands for it
-                const ContAnchor& in = ovl.cont_parent[other];
-                if (in.parent < N) place = chained(place, runs(other), seen_from_other(ReadPlace(in.p_beg, in.rc != 0u), runs(in.parent), runs(other)), runs(in.parent));
-                other = in.parent;
-            }
-            add(r, other, place);
-        }
         std::sort(versions.begin(), versions.end(), [](const auto& x, const auto& y) { return std::tie(x.first, x.second.id, x.second.place.code) < std::tie(y.first, y.second.id, y.second.place.code); });
         versions.erase(std::unique(versions.begin(), versions.end(), [](const auto& x, const auto& y) { return x.first == y.first && x.second.id == y.second.id; }), versions.end());
         c.version_off.assign((size_t)M + 1, 0u);
@@ -2779,6 +2994,25 @@ struct StringGraphEngine {
             if (!U.alive || U.onodes.empty()) continue;
             cand_uids.push_back(uid);
         }
+        // What is left of a molecule from which a circle was taken out may hold nothing but reads that other contigs hold as well.
+        std::vector<int32_t> spare, holders((size_t)M, 0), last((size_t)M, -1);
+        auto reads_of = [&](int32_t uid) {
+            std::vector<int32_t> r;
+            for (int32_t nd : unitigs[(size_t)uid].onodes) if (last[(size_t)(nd >> 1)] != uid) { last[(size_t)(nd >> 1)] = uid; r.push_back(nd >> 1); }
+            return r;
+        };
+        for (int32_t uid : cand_uids) {
+            for (int32_t r : reads_of(uid)) ++holders[(size_t)r];
+            if (unitigs[(size_t)uid].duplicated && !unitigs[(size_t)uid].is_circular) spare.push_back(uid);
+        }
+        std::stable_sort(spare.begin(), spare.end(), [&](int32_t a, int32_t b) { return unitigs[(size_t)a].onodes.size() < unitigs[(size_t)b].onodes.size(); });
+        std::fill(last.begin(), last.end(), -1);
+        for (int32_t uid : spare) {
+            const std::vector<int32_t> reads = reads_of(uid);
+            if (std::any_of(reads.begin(), reads.end(), [&](int32_t r) { return holders[(size_t)r] < 2; })) continue;
+            for (int32_t r : reads) --holders[(size_t)r];
+            cand_uids.erase(std::find(cand_uids.begin(), cand_uids.end(), uid));
+        }
         out.n_dropped_bp = n_dropped_unit_bp;
         if (cand_uids.empty()) return;
 
@@ -2812,14 +3046,28 @@ struct StringGraphEngine {
             }
         }
 
-        // A contig needs a second read that confirms it (a walk of one read is that read) and at least 250 bp.
+        // A contig is a consensus: at least half of it is shown by three reads. Less is no more than those reads, with their errors. As many
+        // may show other DNA in the sample. A contig whose reads are nearer to one than to the genome's depth, in ratio, is from there or from a
+        // molecule of which the genome has few: it is taken for foreign where more contigs are like that than not.
         // Canonical order: longest first, then by sequence.
+        auto shown_by = [&](const UnitigNode& U, double reads) {
+            double all = 0.0, shown = 0.0;
+            for (size_t k = 0; k < U.onodes.size(); ++k) {
+                const uint32_t r = local2global[(size_t)(U.onodes[k] >> 1)];
+                const int32_t before = k > 0 ? U.ovls[k - 1] : U.is_circular ? U.wrap_ovl : 0;
+                const double adds = std::max(0.0, (double)store.meta[r].rle_len - (double)before);
+                all += adds;
+                if ((double)ovl.compat_depth[r] >= reads) shown += adds;
+            }
+            return 2.0 * shown >= all;
+        };
         std::vector<size_t> order;
         order.reserve(R);
-        for (size_t i = 0; i < R; ++i) {
-            if (seqs[i].size() >= 250 && lays[i].reads.size() >= 2) order.push_back(i);
-            else out.n_dropped_bp += (uint64_t)seqs[i].size();
-        }
+        for (size_t i = 0; i < R; ++i) if (seqs[i].size() >= 250 && shown_by(unitigs[(size_t)cand_uids[i]], kConsensus)) order.push_back(i);
+        const auto few = std::stable_partition(order.begin(), order.end(), [&](size_t i) { return shown_by(unitigs[(size_t)cand_uids[i]], std::max((double)kConsensus, std::sqrt(flow_depth))); });
+        if (order.end() - few > few - order.begin()) order.erase(few, order.end());
+        for (const auto& s : seqs) out.n_dropped_bp += (uint64_t)s.size();
+        for (const size_t i : order) out.n_dropped_bp -= (uint64_t)seqs[i].size();
         std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
             if (seqs[a].size() != seqs[b].size()) return seqs[a].size() > seqs[b].size();
             return seqs[a] < seqs[b];
@@ -2961,8 +3209,7 @@ struct StringGraphEngine {
             }
 
             const double t_llr = unitig_trio_llr(uid);
-            if (U.copy_class == CopyClass::TWO_N && !has_phased_interior(uid) &&
-                std::abs(t_llr) < kStrongPolarity && U.phased_frac < 0.25f) {
+            if (U.copy_class == CopyClass::TWO_N && std::abs(t_llr) < kStrongPolarity && U.phased_frac < 0.25f) {
                 owner[k] = Owner::SHARED_2N;
                 decided[k] = 1u;
                 continue;
@@ -3074,205 +3321,6 @@ struct StringGraphEngine {
 
 } // namespace detail
 
-struct TrioChangepointResult {
-    size_t cut = 0;        // 0 means no split; otherwise left=[0, cut), right=[cut, k)
-    uint8_t left_hap = 0;  // 1 or 2 when cut > 0
-    uint8_t right_hap = 0; // opposite of left_hap when cut > 0
-};
-
-// Strictly mirror-symmetric cumulative hap-mer changepoint LLR split (zero new constants).
-// Exact integer prefix/suffix sums, commutative min+max IEEE-754 gain, and canonical unordered
-// flanking Hash128 tie-breaking (skipping exact palindrome ties) guarantee
-// split(rev(p), rev(m), rev(h)) == k - split(p, m, h) bit-for-bit.
-static inline TrioChangepointResult find_mirror_symmetric_trio_split(
-    const std::vector<uint64_t>& p,
-    const std::vector<uint64_t>& m,
-    const std::vector<carina::Hash128>& h,
-    double eff_scale,
-    double thr
-) noexcept {
-    TrioChangepointResult res{};
-    const size_t k = p.size();
-    if (k < 2 || m.size() != k || h.size() != k) return res;
-    const double sc = std::max(1.0, eff_scale);
-    uint64_t pt = 0, mt = 0;
-    for (size_t i = 0; i < k; ++i) { pt += p[i]; mt += m[i]; }
-    if (pt == 0 || mt == 0) return res;
-    const double llr_tot = std::abs(signed_binomial_llr((double)pt / sc, (double)mt / sc));
-
-    double best_gain = -1.0;
-    int64_t best_dist = INT64_MAX;
-    bool best_valid = false;
-    bool best_tie = false;
-    carina::Hash128 best_kmin{}, best_kmax{};
-    size_t best_c = 0;
-    uint8_t best_lh = 0, best_rh = 0;
-
-    auto h_less = [](const carina::Hash128& a, const carina::Hash128& b) noexcept {
-        return (a.h1 != b.h1) ? (a.h1 < b.h1) : (a.h2 < b.h2);
-    };
-
-    uint64_t pl = 0, ml = 0;
-    for (size_t c = 1; c < k; ++c) {
-        pl += p[c - 1];
-        ml += m[c - 1];
-        const uint64_t pr = pt - pl;
-        const uint64_t mr = mt - ml;
-        const double ll = signed_binomial_llr((double)pl / sc, (double)ml / sc);
-        const double lr = signed_binomial_llr((double)pr / sc, (double)mr / sc);
-        if (!((ll > 0.0 && lr < 0.0) || (ll < 0.0 && lr > 0.0))) continue;
-        const double al = std::abs(ll), ar = std::abs(lr);
-        if (al < thr || ar < thr) continue;
-        // Commutative addition (min + max) guarantees exact IEEE-754 mirror symmetry under reversal.
-        const double gain = (std::min(al, ar) + std::max(al, ar)) - llr_tot;
-        if (gain < 2.0 * thr) continue;
-
-        const int64_t dist = std::llabs(2 * (int64_t)c - (int64_t)k);
-        const carina::Hash128& ha = h[c - 1];
-        const carina::Hash128& hb = h[c];
-        const carina::Hash128 kmin = h_less(ha, hb) ? ha : hb;
-        const carina::Hash128 kmax = h_less(ha, hb) ? hb : ha;
-
-        int cmp = 0;
-        if (!best_valid || gain > best_gain) cmp = 1;
-        else if (gain < best_gain) cmp = -1;
-        else if (dist < best_dist) cmp = 1;
-        else if (dist > best_dist) cmp = -1;
-        else if (h_less(kmin, best_kmin)) cmp = 1;
-        else if (h_less(best_kmin, kmin)) cmp = -1;
-        else if (h_less(kmax, best_kmax)) cmp = 1;
-        else if (h_less(best_kmax, kmax)) cmp = -1;
-        else cmp = 0;
-
-        if (cmp > 0) {
-            best_valid = true; best_tie = false;
-            best_gain = gain; best_dist = dist;
-            best_kmin = kmin; best_kmax = kmax;
-            best_c = c;
-            best_lh = (ll > 0.0) ? 1u : 2u;
-            best_rh = (lr > 0.0) ? 1u : 2u;
-        } else if (cmp == 0 && best_valid) {
-            best_tie = true; // exact symmetric palindrome tie: skip split to preserve mirror symmetry
-        }
-    }
-    if (best_valid && !best_tie) {
-        res.cut = best_c;
-        res.left_hap = best_lh;
-        res.right_hap = best_rh;
-    }
-    return res;
-}
-
-// Self-stopping, batch-committed iterative unitig-level Trio dovetail filter.
-// Runs before final Myers transitive reduction so same-phase edges hidden behind opposite-phase
-// overhang-SNP edges are restored, while intact TWO_N homozygous desert bridges stay unphased (0).
-// Every non-breaking iteration strictly shrinks finite ovl.dovetails, guaranteeing termination
-// with zero fixed iteration cap.
-static inline size_t filter_trio_dovetails_iterative(
-    const carina_ext::PackedReadStore& store,
-    OvlGraph& ovl,
-    const carina_ext::TrioYakFilter& trio,
-    int n_threads
-) {
-    if (!trio.active || ovl.dovetails.empty()) return 0;
-    const double thr = strong_trio_llr_threshold();
-    const double one_n_thr = 0.25 * thr; // ln(2): >=1 effective parental locus on a ONE_N unitig
-    const double k_auto = std::max(1.0, (double)trio.k / 4.0);
-    carina_ext::TrioYakFilter trio_off;
-    trio_off.active = false;
-
-    size_t total_dropped = 0;
-    for (int it = 0; !ovl.dovetails.empty(); ++it) {
-        AssemblyOutput tmp_out;
-        detail::StringGraphEngine eng(store, ovl, trio_off, n_threads);
-        if (!eng.build_initial_graph(tmp_out)) break;
-        // Only ONE_N unitigs propagate parental phase; TWO_N desert bridges remain unphased (0).
-        std::vector<int32_t> alive_uids;
-        for (int32_t u = 0; u < eng.n_units(); ++u) {
-            const auto& U = eng.unitigs[(size_t)u];
-            if (U.alive && !U.duplicated && U.copy_class == CopyClass::ONE_N) {
-                alive_uids.push_back(u);
-            }
-        }
-        // Each non-contained read belongs to at most one non-duplicated alive unitig (race-free writes).
-        std::vector<uint8_t> uh(store.size(), 0u);
-        size_t n_chim = 0;
-        #pragma omp parallel num_threads(n_threads) reduction(+:n_chim)
-        {
-            std::string rseq, seq;
-            std::vector<uint64_t> vp, vm;
-            std::vector<carina::Hash128> vh;
-            #pragma omp for schedule(dynamic, 16)
-            for (size_t ai = 0; ai < alive_uids.size(); ++ai) {
-                const auto& U = eng.unitigs[(size_t)alive_uids[ai]];
-                spell_onodes(store, eng.local2global, U.onodes, U.ovls, U.is_circular, U.wrap_ovl,
-                             U.est_bp, eng.rle_to_raw, nullptr, nullptr, nullptr, rseq, seq, nullptr);
-                if (seq.empty()) continue;
-                const auto dc = trio.count_seq_dual(seq, 11, 4);
-                const double c1 = (double)dc.r1 / k_auto;
-                const double c2 = (double)dc.r2 / k_auto;
-                const double llr = signed_binomial_llr(c1, c2);
-                const size_t nr = U.onodes.size();
-
-                bool split_done = false;
-                if (nr >= 2 && dc.r1 > 0 && dc.r2 > 0) {
-                    vp.resize(nr); vm.resize(nr); vh.resize(nr);
-                    for (size_t ri = 0; ri < nr; ++ri) {
-                        const uint32_t gid = eng.local2global[(size_t)(U.onodes[ri] >> 1)];
-                        store.decode_seq(gid, rseq);
-                        const auto rdc = trio.count_seq_dual(rseq, 11, 4);
-                        vp[ri] = (uint64_t)rdc.r1;
-                        vm[ri] = (uint64_t)rdc.r2;
-                        vh[ri] = store.meta[gid].h;
-                    }
-                    const double red = std::max(1.0, (double)U.sum_read_bp / (double)std::max<int32_t>(1, U.est_bp));
-                    const auto cp = find_mirror_symmetric_trio_split(vp, vm, vh, red * k_auto, thr);
-                    if (cp.cut > 0) {
-                        // Trim ONLY outer unphased desert tails (preserving the inner cut boundary cp.cut
-                        // so a PAT -> 0/0 desert -> MAT chimera always severs its junction dovetail!).
-                        auto ok = [&](size_t ri, uint8_t h) { return (h == 1u) ? (vp[ri] > vm[ri]) : (vm[ri] > vp[ri]); };
-                        size_t lo = 0;
-                        while (lo < cp.cut && !ok(lo, cp.left_hap)) ++lo;
-                        for (size_t ri = lo; ri < cp.cut; ++ri) uh[eng.local2global[(size_t)(U.onodes[ri] >> 1)]] = cp.left_hap;
-                        size_t hi = nr;
-                        while (hi > cp.cut && !ok(hi - 1, cp.right_hap)) --hi;
-                        for (size_t ri = cp.cut; ri < hi; ++ri) uh[eng.local2global[(size_t)(U.onodes[ri] >> 1)]] = cp.right_hap;
-                        ++n_chim;
-                        split_done = true;
-                    }
-                }
-                if (!split_done && std::abs(llr) >= one_n_thr) {
-                    const uint8_t h = (llr > 0.0) ? 1u : 2u;
-                    auto read_supports = [&](size_t ri) -> bool {
-                        const uint32_t gid = eng.local2global[(size_t)(U.onodes[ri] >> 1)];
-                        store.decode_seq(gid, rseq);
-                        const auto rdc = trio.count_seq_dual(rseq);
-                        return (h == 1u) ? (rdc.r1 > rdc.r2) : (rdc.r2 > rdc.r1);
-                    };
-                    size_t lo = 0, hi = nr;
-                    while (lo < hi && !read_supports(lo)) ++lo;
-                    while (hi > lo && !read_supports(hi - 1)) --hi;
-                    for (size_t ri = lo; ri < hi; ++ri) uh[eng.local2global[(size_t)(U.onodes[ri] >> 1)]] = h;
-                }
-            }
-        }
-
-        // Batch-commit cross-phase dovetail deletions in deterministic order.
-        size_t kept = 0, dropped = 0;
-        for (size_t i = 0; i < ovl.dovetails.size(); ++i) {
-            const auto& e = ovl.dovetails[i];
-            if (uh[e.u] != 0u && uh[e.v] != 0u && uh[e.u] != uh[e.v]) { ++dropped; continue; }
-            ovl.dovetails[kept++] = e;
-        }
-        ovl.dovetails.resize(kept);
-        total_dropped += dropped;
-        std::cerr << "[CARINA-TRIO-GRAPH] iter=" << it << " dropped_dov=" << dropped
-                  << " kept=" << kept << " chimeras_split=" << n_chim << "\n";
-        if (dropped == 0) break;
-    }
-    return total_dropped;
-}
-
 static inline AssemblyOutput assemble_string_graph(
     const carina_ext::PackedReadStore& store,
     const OvlGraph& ovl,
@@ -3291,7 +3339,7 @@ static inline AssemblyOutput assemble_string_graph(
     const auto sol = eng.resolve_copy_flow(out);
     std::cerr << "[CARINA-V10-FLOW] unitigs=" << sol.walks.copies.size() << " overlaps=" << sol.walks.flow.size()
               << " depth=" << std::fixed << std::setprecision(2) << sol.depth << " locus_depth=" << sol.locus
-              << " artefact_rate=" << std::setprecision(5) << sol.eps << " artefact_sharing=" << std::setprecision(3) << sol.rho << " minor_rate=" << std::setprecision(5) << sol.minor
+              << " artefact_rate=" << std::setprecision(5) << sol.eps << " artefact_share=" << sol.alike << std::setprecision(3) << " minor_rate=" << std::setprecision(5) << sol.minor
               << " walk_ends=" << sol.walks.n_ends << " unlisted_rivals=" << eng.n_unlisted_rivals << " unbalanced=" << sol.walks.n_unbalanced << " rounds=" << sol.n_rounds << "\n";
     eng.export_view_and_invoke_hook(external_ev, pre_unzip_hook, out);
     eng.settle_all_junctions(out);

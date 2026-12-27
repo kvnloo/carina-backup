@@ -1,14 +1,7 @@
-#include "carina/common.hpp"
-#include "carina/em_regime.hpp"
-#include "carina/short_sa_lcp.hpp"
-#include "carina/carina_short_multik.hpp"
-#include "carina/carina_ec_poa.hpp"
-#include "carina/carina_phased_graph.hpp"
-#include "carina/trio_hapmer.hpp"
+#include "carina/allelic_contigs.hpp"
 #include "carina/carina_ext_store.hpp"
-#include "carina/carina_ext_index.hpp"
-#include "carina/carina_ext_ec_ovl.hpp"
-#include "carina/carina_ext_graph.hpp"
+#include "carina/carina_short_multik.hpp"
+#include "carina/common.hpp"
 #include "carina/v10/hpc_seed.hpp"
 #include "carina/v10/kmer_spectrum.hpp"
 #include "carina/v10/hap_ec.hpp"
@@ -36,25 +29,6 @@
 
 using namespace carina;
 
-
-static void write_contigs_fasta(const std::string& path, const std::vector<ContigOut>& contigs) {
-    std::ofstream ofs(path);
-    if (!ofs.is_open()) {
-        std::cerr << "[ERROR] Cannot write " << path << "\n";
-        std::exit(2);
-    }
-    for (const auto& c : contigs) {
-        ofs << ">" << c.name << " len=" << c.seq.size()
-            << " circ=" << (c.is_circular ? 1 : 0)
-            << " dosage=" << c.dosage
-            << " depth=" << std::fixed << std::setprecision(1) << c.mean_depth << "\n";
-        const size_t W = 80;
-        for (size_t p = 0; p < c.seq.size(); p += W) {
-            ofs.write(c.seq.data() + p, std::min(W, c.seq.size() - p));
-            ofs << "\n";
-        }
-    }
-}
 
 static std::vector<std::string> split_read_paths(const std::vector<std::string>& raw_list) {
     std::vector<std::string> out;
@@ -89,70 +63,18 @@ static bool split_strict_paths(const std::vector<std::string>& raw_list, const c
 }
 
 struct PeekFileResult {
-    bool ok = false;
-    bool is_bam = false;
+    bool ok = false, has_long = false;
     size_t n_seen = 0;
-    bool has_long = false;
 };
 
-static PeekFileResult peek_seq_file(const std::string& rp, size_t geom_span_bp) {
+// Looks into a file up to its first read of so many bases.
+static PeekFileResult peek_seq_file(const std::string& path, size_t long_enough) {
     PeekFileResult res;
-    if (is_bam_file(rp)) {
-        res.is_bam = true;
-        res.ok = peek_bam_zlib(rp, geom_span_bp, res.n_seen, res.has_long);
-        return res;
-    }
-    gzFile gz = gzopen(rp.c_str(), "rb");
-    if (!gz) return res;
-    gzbuffer(gz, 1 << 20);
-    std::vector<char> buf(65536);
-    std::string line, seq, plus, qual;
-    bool file_has_long = false;
-    size_t file_seen = 0;
-    while (gz_readline(gz, line, buf)) {
-        if (line.empty()) continue;
-        if (line[0] == '@') {
-            if (!gz_readline(gz, seq, buf)) break;
-            if (!gz_readline(gz, plus, buf)) break;
-            if (!gz_readline(gz, qual, buf)) break;
-            if (seq.empty()) continue;
-            ++file_seen;
-            if (seq.size() >= geom_span_bp) {
-                file_has_long = true;
-                break;
-            }
-        } else if (line[0] == '>') {
-            size_t slen = 0;
-            while (gz_readline(gz, line, buf)) {
-                if (line.empty()) continue;
-                if (line[0] == '>') {
-                    if (slen > 0) {
-                        ++file_seen;
-                        if (slen >= geom_span_bp) { file_has_long = true; break; }
-                    }
-                    slen = 0;
-                } else {
-                    slen += line.size();
-                }
-            }
-            if (!file_has_long && slen > 0) {
-                ++file_seen;
-                if (slen >= geom_span_bp) file_has_long = true;
-            }
-            break;
-        } else {
-            gzclose(gz);
-            return res;
-        }
-    }
-    int gz_err = Z_OK;
-    gzerror(gz, &gz_err);
-    bool eof_bad = !file_has_long && (gzeof(gz) == 0 || (gz_err != Z_OK && gz_err != Z_STREAM_END));
-    int cl = gzclose(gz);
-    if (eof_bad || (!file_has_long && cl != Z_OK)) return res;
-    res.ok = true;
-    res.n_seen = file_seen;
-    res.has_long = file_has_long;
+    res.ok = carina_ext::visit_reads(path, [&](std::string&& s, std::string&&) {
+        ++res.n_seen;
+        res.has_long = s.size() >= long_enough;
+        return !res.has_long;
+    });
     return res;
 }
 
@@ -249,43 +171,28 @@ int main(int argc, char** argv) {
 
     // 0. Validate incompatible CLI option combinations before streaming peek
     const bool has_raw_parents = (!maternal_fq.empty() || !paternal_fq.empty());
-    bool use_ext_mem = force_ext_mem
-                          || (!hap1_yak.empty() && !hap2_yak.empty())
-                          || (read_paths.size() > 1)
-                          || has_ul_hic;
-    if (use_ext_mem && has_raw_parents) {
-        std::cerr << "[ERROR] Cannot combine --maternal/--paternal with --external-mem, --hap1-yak/--hap2-yak, or --ul/--h1/--h2.\n";
+    if (has_raw_parents && !hap1_yak.empty()) {
+        std::cerr << "[ERROR] Give the parents once: as reads (--maternal/--paternal) or as k-mer tables (--hap1-yak/--hap2-yak).\n";
         return 2;
     }
-    if (use_ext_mem && !fq2.empty()) {
-        std::cerr << "[ERROR] --reads2 is not supported with the external-memory/Trio long-read engine.\n";
-        return 2;
-    }
-    auto wants_long_read_output = [&]() { // files that only that engine writes
+    auto wants_long_read_output = [&]() { // files that only the long-read engine writes
         const char* option = !out_primary.empty() ? "--primary" : !out_joins.empty() ? "--unphased-joins" : nullptr;
-        if (option) std::cerr << "[ERROR] " << option << " requires the external-memory long-read engine (--external-mem).\n";
+        if (option) std::cerr << "[ERROR] " << option << " requires long reads (>= 605 bp).\n";
         return option != nullptr;
     };
-    if (has_raw_parents && wants_long_read_output()) return 2;
+
+    auto write_nothing = [&]() { // every file that was asked for, without a contig
+        bool ok = true;
+        for (const auto* file : {&out_fa, &out_primary, &out_hap1, &out_hap2, &out_joins}) if (!file->empty()) ok &= std::ofstream(*file).good();
+        if (!out_gfa.empty()) ok &= carina::v10::write_gfa1(out_gfa, {}, {});
+        if (!out_stats.empty()) ok &= (std::ofstream(out_stats) << "{\n  \"mode\": \"empty\",\n  \"regimes_M\": 0,\n  \"n_contigs\": 0,\n  \"n_circular\": 0,\n  \"elapsed_s\": 0.0\n}\n").good();
+        return ok;
+    };
 
     // 1. Fast O(1)-RAM streaming geometric span & quality peek across ALL input files
     //    (supports FASTQ/FASTA/.gz and native BGZF BAM/uBAM with record-geometry validation)
-    constexpr size_t GEOM_SPAN_BP = 605;
-    bool any_bam = false;
-    for (const auto& rp : read_paths) {
-        if (is_bam_file(rp)) { any_bam = true; break; }
-    }
-    if (!any_bam && !fq2.empty() && is_bam_file(fq2)) any_bam = true;
-    if (any_bam && (use_ext_mem || !fq2.empty() || !out_primary.empty() || !out_joins.empty())) {
-        std::cerr << "[ERROR] BAM/uBAM input is only supported by the in-memory engine "
-                     "(single --reads file without --reads2, --external-mem, or --hap1-yak/--hap2-yak).\n";
-        return 2;
-    }
-
-    bool input_is_bam = any_bam;
-    bool all_short_geom = true;
-    bool any_file_short_only = false;
-    std::string first_short_file;
+    constexpr size_t GEOM_SPAN_BP = carina_ext::kLongRead;
+    bool all_short_geom = true, input_is_bam = false;
     size_t peek_count = 0;
 
     for (const auto& rp : read_paths) {
@@ -295,12 +202,8 @@ int main(int argc, char** argv) {
             return 2;
         }
         peek_count += pr.n_seen;
-        if (pr.has_long) {
-            all_short_geom = false;
-        } else if (pr.n_seen > 0) {
-            any_file_short_only = true;
-            if (first_short_file.empty()) first_short_file = rp;
-        }
+        all_short_geom = all_short_geom && !pr.has_long;
+        input_is_bam = input_is_bam || is_bam_file(rp);
     }
     if (!fq2.empty()) {
         PeekFileResult pr2 = peek_seq_file(fq2, GEOM_SPAN_BP);
@@ -316,11 +219,6 @@ int main(int argc, char** argv) {
                          "while the other is non-empty.\n";
             return 2;
         }
-    }
-    if (read_paths.size() > 1 && any_file_short_only) {
-        std::cerr << "[ERROR] Multi-file --reads requires long-read (>= 605 bp) files; "
-                     "short-read-only file rejected: " << first_short_file << "\n";
-        return 2;
     }
     if (peek_count == 0) {
         if (!maternal_fq.empty()) {
@@ -346,18 +244,7 @@ int main(int argc, char** argv) {
         if (has_ul_hic && !validate_ul_hic_headers()) {
             return 2;
         }
-        std::ofstream ofs(out_fa);
-        if (!ofs.good()) return 2;
-        if (!out_primary.empty()) { std::ofstream pfs(out_primary); if (!pfs.good()) return 2; }
-        if (!out_hap1.empty())    { std::ofstream h1f(out_hap1);    if (!h1f.good()) return 2; }
-        if (!out_hap2.empty())    { std::ofstream h2f(out_hap2);    if (!h2f.good()) return 2; }
-        if (!out_gfa.empty() && !write_gfa1(out_gfa, {})) return 2;
-        if (!out_stats.empty()) {
-            std::ofstream sfs(out_stats);
-            sfs << "{\n  \"mode\": \"empty\",\n  \"regimes_M\": 0,\n  \"n_contigs\": 0,\n  \"n_circular\": 0,\n  \"elapsed_s\": 0.0\n}\n";
-            if (!sfs.good()) return 2;
-        }
-        return 0;
+        return write_nothing() ? 0 : 2;
     }
 
     // -------------------------------------------------------------------------
@@ -387,18 +274,14 @@ int main(int argc, char** argv) {
         if (wants_long_read_output()) return 2;
         int rc = carina_short::assemble_short_multik(fq1, fq2, out_fa, out_gfa, out_stats, n_threads);
         if (rc == 0 && (!out_hap1.empty() || !out_hap2.empty())) {
-            std::vector<std::pair<std::string, std::string>> c_raw;
-            if (read_fastq_file(out_fa, c_raw)) {
-                std::vector<ContigOut> c_out;
-                for (size_t i = 0; i < c_raw.size(); ++i) {
-                    ContigOut co; co.name = "ctg_" + std::to_string(i + 1); co.seq = std::move(c_raw[i].first);
-                    c_out.push_back(std::move(co));
-                }
-                TrioHapmerIndex empty_idx;
-                auto dip_s = partition_diploid_haplotypes(c_out, empty_idx);
-                if (!out_hap1.empty()) write_contigs_fasta(out_hap1, dip_s.hap1);
-                if (!out_hap2.empty()) write_contigs_fasta(out_hap2, dip_s.hap2);
-            }
+            std::vector<carina::v10::ContigRecord> contigs;
+            if (!carina_ext::visit_reads(out_fa, [&](std::string&& s, std::string&&) {
+                    contigs.push_back({"ctg_" + std::to_string(contigs.size() + 1), std::move(s)});
+                    return true;
+                })) return 2;
+            const auto sets = split_alleles(contigs);
+            if (!out_hap1.empty() && !carina::v10::write_fasta_records(out_hap1, sets[0])) return 2;
+            if (!out_hap2.empty() && !carina::v10::write_fasta_records(out_hap2, sets[1])) return 2;
         }
         return rc;
     }
@@ -409,105 +292,13 @@ int main(int argc, char** argv) {
         if (!validate_ul_hic_headers()) {
             return 2;
         }
-        if (!use_ext_mem) {
-            std::cerr << "[ERROR] --ul/--h1/--h2 require the unified long-read engine.\n";
-            return 2;
-        }
-    }
-
-    // Deterministic HPC k=21 spectrum routing & fixed-limit memory guard for single-file long-read
-    // FASTQ/FASTA inputs. Pure long-read high-accuracy streams (median contiguous ACGT span >= 605 bp,
-    // RLE >= 250, and empirical HPC error rate <= 0.005) auto-route onto the unified external-memory v10
-    // engine by default; noisy ONT and short+long hybrid mixtures stay on the in-memory engine subject to
-    // deterministic host/cgroup/RLIMIT_AS bounds.
-    constexpr double kAutoExtMaxEpsHpc = 0.005;
-    bool auto_v10 = false;
-    bool auto_b2_fits = false;
-    if (!use_ext_mem && !any_bam && fq2.empty() && !has_raw_parents) {
-        struct stat st{};
-        if (::stat(fq1.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
-            const carina::v10::HpcSpectrum spec = carina::v10::estimate_hpc_spectrum_from_file(fq1);
-            auto est_b2_budget = [&](uint64_t& est_bytes, uint64_t& eff_rle) {
-                // Uncompacted Branch 2B uses ~32 B/base; above Pre-EC coverage saturation (K_CAP = 120x),
-                // raw input stays compact (~4 B/base) while active EC/graph depth is capped at ~120x.
-                constexpr uint64_t kBranch2BytesPerBase = 32ULL;
-                constexpr uint64_t kRawStoreBytesPerBase = 4ULL;
-                constexpr uint64_t kActiveBytesPerBase = 28ULL;
-                constexpr uint64_t kPreEcSatCap = 120ULL;
-                const uint64_t umax = std::numeric_limits<uint64_t>::max();
-                if (spec.modal_cov > kPreEcSatCap) {
-                    const uint64_t act_acgt = (spec.total_acgt / spec.modal_cov) * kPreEcSatCap +
-                                              ((spec.total_acgt % spec.modal_cov) * kPreEcSatCap) / spec.modal_cov;
-                    const uint64_t b_raw = (spec.total_acgt > umax / kRawStoreBytesPerBase)
-                        ? umax : (spec.total_acgt * kRawStoreBytesPerBase);
-                    const uint64_t b_act = (act_acgt > umax / kActiveBytesPerBase)
-                        ? umax : (act_acgt * kActiveBytesPerBase);
-                    est_bytes = (b_raw > umax - b_act) ? umax : (b_raw + b_act);
-                    eff_rle = (spec.total_rle / spec.modal_cov) * kPreEcSatCap +
-                              ((spec.total_rle % spec.modal_cov) * kPreEcSatCap) / spec.modal_cov;
-                } else {
-                    est_bytes = (spec.total_acgt > umax / kBranch2BytesPerBase)
-                        ? umax : (spec.total_acgt * kBranch2BytesPerBase);
-                    eff_rle = spec.total_rle;
-                }
-            };
-            if (spec.ok && spec.total_acgt > 0ULL) {
-                uint64_t est_b2_a = 0ULL, eff_rle_a = 0ULL;
-                est_b2_budget(est_b2_a, eff_rle_a);
-                const uint64_t lim_a = carina::v10::mem_detail::fixed_memory_limit_bytes();
-                const bool fits_mem_a = (lim_a == 0ULL || est_b2_a <= lim_a);
-                const bool fits_rle_a = (eff_rle_a <= (uint64_t)std::numeric_limits<int32_t>::max());
-                auto_b2_fits = fits_mem_a && fits_rle_a;
-                // Shared kAutoExtMaxEpsHpc defined at branch-routing scope above.
-                const bool median_is_long = (spec.n_reads > 0ULL && spec.n_reads_long * 2ULL > spec.n_reads);
-                if (median_is_long && spec.emp_eps_hpc <= kAutoExtMaxEpsHpc) {
-                    use_ext_mem = true;
-                    auto_v10 = true;
-                    std::cerr << "[CARINA-ROUTE] Auto-routing high-accuracy long-read input to unified v10 engine "
-                              << "(n_reads=" << spec.n_reads << " long=" << spec.n_reads_long
-                              << " emp_eps_hpc=" << std::scientific << std::setprecision(3) << spec.emp_eps_hpc
-                              << std::fixed << ")\n";
-                }
-            }
-            if (!use_ext_mem && spec.ok && spec.total_acgt > 0ULL) {
-                uint64_t est_b2_bytes = 0ULL, eff_rle = 0ULL;
-                est_b2_budget(est_b2_bytes, eff_rle);
-                const uint64_t limit_bytes = carina::v10::mem_detail::fixed_memory_limit_bytes();
-                const bool b2_int32_overflow = (eff_rle > (uint64_t)std::numeric_limits<int32_t>::max());
-                const bool exceeds_limit = (limit_bytes > 0ULL) && (est_b2_bytes > limit_bytes);
-                const double est_b2_gib = (double)est_b2_bytes / (1024.0 * 1024.0 * 1024.0);
-                const double limit_gib = (double)limit_bytes / (1024.0 * 1024.0 * 1024.0);
-                std::cerr << "[CARINA-SPECTRUM] total_bases=" << spec.total_acgt
-                          << " total_rle=" << spec.total_rle
-                          << " modal_cov=" << spec.modal_cov
-                          << " valley_cov=" << spec.valley_cov
-                          << " emp_eps_hpc=" << std::scientific << std::setprecision(3) << spec.emp_eps_hpc
-                          << std::fixed << std::setprecision(2)
-                          << " est_b2_gib=" << est_b2_gib
-                          << " limit_gib=" << limit_gib << "\n";
-                if (exceeds_limit || b2_int32_overflow) {
-                    const char* bound_msg = (exceeds_limit && b2_int32_overflow)
-                        ? "est_b2_gib > limit_gib and total_rle > INT32_MAX"
-                        : (b2_int32_overflow ? "total_rle > INT32_MAX" : "est_b2_gib > limit_gib");
-                    std::cerr << "[ERROR] Input (total_bases=" << spec.total_acgt
-                              << ", total_rle=" << spec.total_rle
-                              << ", emp_eps_hpc=" << std::scientific << std::setprecision(3) << spec.emp_eps_hpc
-                              << std::fixed << std::setprecision(2)
-                              << ", est_b2_gib=" << est_b2_gib
-                              << ", limit_gib=" << limit_gib
-                              << ") exceeds the in-memory engine limit (" << bound_msg << "). "
-                              << "Pass --external-mem to use the sharded external-memory engine "
-                              << "(validated for high-accuracy diploid HiFi reads).\n";
-                    return 2;
-                }
-            }
-        }
     }
 
     // -------------------------------------------------------------------------
-    // Branch 2A: External-Memory Sharded Long-Read Engine
+    // Branch 2: Long Reads of Any Kind, With or Without Short Ones, on Disk
     // -------------------------------------------------------------------------
-    if (use_ext_mem) {
+    if (!fq2.empty()) read_paths.push_back(fq2);
+    {
         bool created_tmp = false;
         bool tmp_already_created = false;
         if (tmp_dir.empty()) {
@@ -543,103 +334,44 @@ int main(int argc, char** argv) {
             }
         };
 
-        carina_ext::PackedReadStore raw_store;
-        RegimeMixture raw_mix;
-        if (!carina_ext::stream_load_packed_reads(read_paths, tmp_dir + "/raw_reads.2bit", raw_store, raw_mix, n_threads)) {
+        carina_ext::PackedReadStore raw_store, short_store;
+        std::vector<size_t> in_file;
+        bool loaded = carina_ext::load_reads(read_paths, tmp_dir, raw_store, short_store, n_threads, &in_file);
+        if (loaded && !fq2.empty() && in_file.back() != in_file[in_file.size() - 2]) {
+            std::cerr << "[ERROR] Paired-end input mismatch: " << in_file[in_file.size() - 2] << " reads in " << read_paths[read_paths.size() - 2] << ", " << in_file.back() << " in " << fq2 << "\n";
+            loaded = false;
+        }
+        if (!loaded) {
             raw_store.close_mapping();
+            short_store.close_mapping();
             cleanup_tmp();
             return 2;
         }
-        if (raw_store.empty()) {
+        // Nothing to assemble: no read has as many runs of equal bases as an overlap needs.
+        if (std::none_of(raw_store.meta.begin(), raw_store.meta.end(), [](const auto& r) { return r.rle_len >= 250; })) {
+            const bool written = write_nothing();
             raw_store.close_mapping();
-            std::ofstream ofs(out_fa);
-            if (!ofs.good()) { cleanup_tmp(); return 2; }
-            if (!out_primary.empty()) { std::ofstream pfs(out_primary); if (!pfs.good()) { cleanup_tmp(); return 2; } }
-            if (!out_joins.empty())   { std::ofstream jfs(out_joins);   if (!jfs.good()) { cleanup_tmp(); return 2; } }
-            if (!out_hap1.empty())    { std::ofstream h1f(out_hap1);    if (!h1f.good()) { cleanup_tmp(); return 2; } }
-            if (!out_hap2.empty())    { std::ofstream h2f(out_hap2);    if (!h2f.good()) { cleanup_tmp(); return 2; } }
-            if (!out_gfa.empty() && !write_gfa1(out_gfa, {})) { cleanup_tmp(); return 2; }
-            if (!out_stats.empty()) {
-                std::ofstream sfs(out_stats);
-                sfs << "{\n  \"mode\": \"empty\",\n  \"regimes_M\": 0,\n  \"n_contigs\": 0,\n  \"n_circular\": 0,\n  \"elapsed_s\": 0.0\n}\n";
-                if (!sfs.good()) { cleanup_tmp(); return 2; }
-            }
+            short_store.close_mapping();
             cleanup_tmp();
-            return 0;
+            return written ? 0 : 2;
         }
-        uint64_t n_long_rle = 0;
-        for (const auto& m : raw_store.meta) if (m.rle_len >= 250) ++n_long_rle;
-        if (n_long_rle == 0) {
-            std::cerr << "[ERROR] External-memory long-read engine received no reads >= 250 RLE bases.\n";
-            raw_store.close_mapping();
-            cleanup_tmp();
-            return 2;
-        }
-        // If auto-routed (zero explicit --external-mem/--primary/--unphased-joins/--ul/--h1/--hap1-yak) and
-        // full-corpus 2D EM reveals a bimodal HiFi + noisy-ONT mixture (M >= 2 with a long regime eps_base >= 0.04)
-        // that fits in memory, fall through cleanly to the hybrid-capable in-memory engine (Branch 2B) until
-        // unified v10/nanopore lands.
-        if (auto_v10 && out_primary.empty() && out_joins.empty() && auto_b2_fits && raw_mix.M >= 2) {
-            double tot_long_bp = 0.0, ont_long_bp = 0.0;
-            double max_long_eps = 0.0;
-            for (const auto& rp : raw_mix.regimes) {
-                if (!rp.is_short && rp.count > 0) {
-                    const double r_bp = (double)rp.count * std::max(1.0, rp.mean_len);
-                    tot_long_bp += r_bp;
-                    if (rp.eps_base >= 0.04) {
-                        ont_long_bp += r_bp;
-                        if (rp.eps_base > max_long_eps) max_long_eps = rp.eps_base;
-                    }
-                }
-            }
-            if (max_long_eps >= 0.04 && tot_long_bp > 0.0 && ont_long_bp >= 0.05 * tot_long_bp) {
-                std::cerr << "[CARINA-ROUTE] Detected bimodal HiFi+ONT mixture (M=" << raw_mix.M
-                          << " ont_bp_frac=" << std::fixed << std::setprecision(3) << (ont_long_bp / tot_long_bp)
-                          << " max_long_eps=" << std::setprecision(4) << max_long_eps
-                          << ") -> routing to hybrid-capable in-memory engine\n";
-                raw_store.close_mapping();
-                cleanup_tmp();
-                use_ext_mem = false;
-            }
-        }
-        if (use_ext_mem) {
+        const std::array<uint64_t, 2> long_reads{raw_store.size(), raw_store.total_raw_bases}, short_reads{short_store.size(), short_store.total_raw_bases};
         const carina::v10::HpcSpectrum ext_spec = carina::v10::estimate_hpc_spectrum_from_store(raw_store, n_threads);
-        for (auto& rp : raw_mix.regimes) {
-            if (!rp.is_short) rp.eps_rle = ext_spec.emp_eps_hpc;
-        }
-        std::cerr << "[CARINA-EXT] Loaded " << raw_store.size() << " reads ("
+        std::cerr << "[CARINA-EXT] Loaded " << raw_store.size() << " long and " << short_store.size() << " short reads ("
                   << std::fixed << std::setprecision(2) << (raw_store.total_raw_bases / 1e9)
                   << " Gb raw, " << (raw_store.total_rle_bases / 1e9) << " Gb RLE) in "
                   << elapsed() << "s | spectrum modal_cov=" << ext_spec.modal_cov
                   << " valley=" << ext_spec.valley_cov
                   << " eps_hpc=" << std::scientific << std::setprecision(3) << ext_spec.emp_eps_hpc
                   << std::fixed << "\n";
-        if (ext_spec.modal_cov > 0 && ext_spec.emp_eps_hpc > kAutoExtMaxEpsHpc) {
-            if (auto_v10 && out_primary.empty() && out_joins.empty() && auto_b2_fits) {
-                std::cerr << "[CARINA-ROUTE] Post-load HPC error exceeds disk-backed scope (emp_eps_hpc="
-                          << std::fixed << std::setprecision(4) << ext_spec.emp_eps_hpc
-                          << " > " << kAutoExtMaxEpsHpc << "); falling back to in-memory engine\n";
-                raw_store.close_mapping();
-                cleanup_tmp();
-                use_ext_mem = false;
-            } else {
-                std::cerr << "[ERROR] The external-memory / Trio / Hi-C / ultra-long engine is validated for "
-                          << "high-accuracy long reads (emp_eps_hpc <= " << std::fixed << std::setprecision(4)
-                          << kAutoExtMaxEpsHpc << "); measured emp_eps_hpc=" << ext_spec.emp_eps_hpc
-                          << " (modal_cov=" << ext_spec.modal_cov
-                          << "). Refusing to avoid silent assembly corruption.\n";
-                raw_store.close_mapping();
-                cleanup_tmp();
-                return 2;
-            }
-        }
-        if (use_ext_mem) {
 
-        // Optional native parental Trio .yak hap-mer loading & read labeling
+        // What the parents tell of every read, from their k-mer tables or from their reads
         carina_ext::TrioYakFilter trio;
-        if (!hap1_yak.empty() && !hap2_yak.empty()) {
-            if (!trio.load_trio_yaks(hap1_yak, hap2_yak, n_threads)) {
+        if (!hap1_yak.empty() || has_raw_parents) {
+            const bool ok = has_raw_parents ? trio.learn_from_reads(paternal_fq, maternal_fq, raw_store, n_threads) : trio.load_trio_yaks(hap1_yak, hap2_yak, n_threads);
+            if (!ok) {
                 raw_store.close_mapping();
+                short_store.close_mapping();
                 cleanup_tmp();
                 return 2;
             }
@@ -659,6 +391,15 @@ int main(int argc, char** argv) {
             }
             std::cerr << "[CARINA-TRIO] Labeled reads in " << elapsed() << "s: hap1=" << n_h1
                       << " hap2=" << n_h2 << " hom/ambig=" << (Nr - n_h1 - n_h2) << "\n";
+            // Markers that hardly any read has are from somebody else.
+            const bool no_father = trio.n_hap1_kmers >= 1000 && n_h1 * 200 < Nr, no_mother = trio.n_hap2_kmers >= 1000 && n_h2 * 200 < Nr;
+            if (has_raw_parents && (no_father || no_mother)) {
+                std::cerr << "[ERROR] Hardly any read has what is particular to the " << (no_father ? "paternal" : "maternal") << " reads; is this the right sample?\n";
+                raw_store.close_mapping();
+                short_store.close_mapping();
+                cleanup_tmp();
+                return 2;
+            }
         }
 
         // Clone raw 2-bit backing file for EC working store (preserving raw_store on disk for polishing)
@@ -672,7 +413,7 @@ int main(int argc, char** argv) {
 
         // Stage B: CARINA v1.0 3-Round SNP/PSV-Preserving Haplotype-Aware Error Correction
         // Initialized strictly from the quality-independent empirical HPC k-mer spectrum.
-        auto ec_st = carina::v10::run_hap_ec(ec_store, raw_mix, tmp_dir, n_threads, 3);
+        auto ec_st = carina::v10::run_hap_ec(ec_store, ext_spec.emp_eps_hpc, tmp_dir, n_threads);
         if (!ec_st.ok) {
             ec_store.close_mapping();
             raw_store.close_mapping();
@@ -680,7 +421,7 @@ int main(int argc, char** argv) {
             return 2;
         }
 
-        if (!carina::v10::select_reads(raw_store, ec_store, tmp_dir + "/validated.2bit", n_threads)) {
+        if (!carina::v10::select_reads(raw_store, ec_store, tmp_dir + "/validated.2bit", n_threads, ec_st.first)) {
             std::cerr << "[ERROR] Failed writing validated read store (" << tmp_dir << "/validated.2bit)\n";
             ec_store.close_mapping();
             raw_store.close_mapping();
@@ -688,39 +429,22 @@ int main(int argc, char** argv) {
             return 2;
         }
 
-        // Refresh Trio hap-mer labels with RLE-safe dual counts (omits k-mers spanning HP runs >= 11)
+        // What the parents tell of the reads once most errors are gone (k-mers over long homopolymers left out)
         if (trio.active) {
-            const uint32_t Nr = (uint32_t)ec_store.size();
-            uint64_t n_h1 = 0, n_h2 = 0;
-            #pragma omp parallel num_threads(n_threads) reduction(+:n_h1, n_h2)
+            #pragma omp parallel num_threads(n_threads)
             {
                 std::string s;
                 #pragma omp for schedule(dynamic, 128)
-                for (uint32_t i = 0; i < Nr; ++i) {
+                for (uint32_t i = 0; i < (uint32_t)ec_store.size(); ++i) {
                     ec_store.decode_seq(i, s);
-                    const auto dc_ec = trio.count_seq_dual(s, 11, 4);
-                    const uint8_t lab_rle = carina_ext::TrioYakFilter::label_from_counts(dc_ec.r1, dc_ec.r2);
-                    // Only label EC reads for OVL exclusion when supported by >=2 independent connected
-                    // k-mer clusters (0.5 * strong_trio_llr_threshold() = 2*ln(2)), preventing single-locus
-                    // parental dropout from deleting homozygous-desert overlaps while separating repeat arrays.
-                    const double cllr = carina::v10::signed_binomial_llr((double)dc_ec.rc1, (double)dc_ec.rc2);
-                    ec_store.meta[i].trio_hap = (std::abs(cllr) >= 0.5 * carina::v10::strong_trio_llr_threshold())
-                        ? (uint8_t)((cllr > 0.0) ? 1u : 2u) : 0u;
-                    if (i < raw_store.size()) {
-                        uint8_t rlab = raw_store.meta[i].trio_hap;
-                        raw_store.meta[i].trio_hap = (lab_rle != 0u) ? lab_rle : rlab;
-                    }
-                    if (lab_rle == 1u) ++n_h1;
-                    else if (lab_rle == 2u) ++n_h2;
+                    const auto counts = trio.count_seq_dual(s, 11, 4);
+                    if (const uint8_t label = carina_ext::TrioYakFilter::label_from_counts(counts.r1, counts.r2)) raw_store.meta[i].trio_hap = label;
                 }
             }
-            std::cerr << "[CARINA-TRIO] Re-labeled EC reads (RLE-safe) in " << std::fixed << std::setprecision(2)
-                      << elapsed() << "s: hap1=" << n_h1 << " hap2=" << n_h2
-                      << " hom/ambig=" << (Nr - n_h1 - n_h2) << "\n";
         }
 
         // Stage C: CARINA v1.0 Overlap Discovery + Unified Phased String Graph (with pre-unzip UL/Hi-C hook)
-        auto ovl_res = carina::v10::discover_overlaps(ec_store, tmp_dir, n_threads, ec_st.emp_eps_hpc);
+        auto ovl_res = carina::v10::discover_overlaps(ec_store, tmp_dir, n_threads, ec_st.emp_eps_hpc, ec_st.sites, ec_st.lengths, ec_st.first);
         if (!ovl_res.ok) {
             ec_store.close_mapping();
             raw_store.close_mapping();
@@ -745,18 +469,17 @@ int main(int argc, char** argv) {
                           << " hic_pairs=" << phase_ev.hic_contacts.size() << "\n";
             };
         }
-        if (trio.active) {
-            for (size_t i = 0; i < ec_store.size(); ++i) ec_store.meta[i].trio_hap = 0u;
-            carina::v10::filter_trio_dovetails_iterative(ec_store, ovl_res, trio, n_threads);
-        }
         auto asm_out = carina::v10::assemble_string_graph(ec_store, ovl_res, trio, n_threads, nullptr, pre_hook);
-        const bool infer_owners = !trio.active && (!out_hap1.empty() || !out_hap2.empty());
+        const bool trio_was_active = trio.active;
+        const uint64_t trio_pat_kmers = trio.n_hap1_kmers, trio_mat_kmers = trio.n_hap2_kmers;
+        trio = {};
+        const bool infer_owners = !trio_was_active && (!out_hap1.empty() || !out_hap2.empty());
         carina::v10::origin::Terminals terminal_span;
         if (infer_owners) terminal_span = carina::v10::origin::terminals(asm_out, ovl_res, ec_store);
         ec_store.close_mapping();
         std::vector<carina::v10::OvlEdge>().swap(ovl_res.dovetails);
         std::vector<carina::v10::RepulsivePair>().swap(ovl_res.repulsive_pairs);
-        std::vector<std::array<uint32_t, 2>>().swap(ovl_res.containers);
+        decltype(ovl_res.containers)().swap(ovl_res.containers);
         if (!ul_hic_ok) {
             raw_store.close_mapping();
             cleanup_tmp();
@@ -927,8 +650,10 @@ int main(int argc, char** argv) {
             carina::v10::polish_contigs(
                 asm_out.all_contigs, raw_store, n_threads,
                 ext_spec.emp_eps_hpc,
-                &contig_hap, lay_ptr, &ovl_res, 0ULL, &contig_flipped
+                &contig_hap, lay_ptr, &ovl_res, 0ULL, &contig_flipped,
+                {&short_store, short_store.empty() ? 0.0 : carina::v10::estimate_hpc_spectrum_from_store(short_store, n_threads).emp_eps_hpc, true}
             );
+            short_store.close_mapping();
             std::vector<carina::v10::ContigLayout>().swap(asm_out.all_layouts);
             for (auto& p : joins) {
                 const int kt = (p.contig < contig_flipped.size()) ? (int)contig_flipped[p.contig] : -1;
@@ -1028,14 +753,20 @@ int main(int argc, char** argv) {
             sfs << std::fixed << std::setprecision(5);
             sfs << "{\n"
                 << "  \"mode\": \"external_mem_sharded_wgs\",\n"
-                << "  \"trio_mode\": \"" << (trio.active ? "full_trio" : "proband_only") << "\",\n"
-                << "  \"regimes_M\": " << raw_mix.M << ",\n"
+                << "  \"trio_mode\": \"" << (!trio_was_active ? "proband_only" : !has_raw_parents || (!paternal_fq.empty() && !maternal_fq.empty()) ? "full_trio" : maternal_fq.empty() ? "duo_paternal" : "duo_maternal") << "\",\n"
+                << "  \"pat_hapmers\": " << trio_pat_kmers << ",\n"
+                << "  \"mat_hapmers\": " << trio_mat_kmers << ",\n"
+                << "  \"regimes_M\": " << (short_reads[0] > 0 ? 2 : 1) << ",\n"
+                << "  \"n_long_reads\": " << long_reads[0] << ",\n"
+                << "  \"long_bases\": " << long_reads[1] << ",\n"
+                << "  \"n_short_reads\": " << short_reads[0] << ",\n"
+                << "  \"short_bases\": " << short_reads[1] << ",\n"
                 << "  \"n_contigs\": " << asm_out.all_contigs.size() << ",\n"
                 << "  \"n_primary\": " << n_pri_out << ",\n"
                 << "  \"n_hap1\": " << n_h1_out << ",\n"
                 << "  \"n_hap2\": " << n_h2_out << ",\n"
                 << "  \"n_circular\": " << asm_out.n_circular << ",\n"
-                << "  \"n_chimeras_cut\": " << ovl_res.n_chim_cut << ",\n"
+                << "  \"n_reads_cut\": " << ec_st.reads_cut << ",\n"
                 << "  \"n_cross_hap_cut\": " << ovl_res.n_cross_cut << ",\n";
             if (has_ul_hic) {
                 sfs << "  \"ul_reads_mapped\": " << phase_ev.n_ul_reads_mapped << ",\n"
@@ -1060,243 +791,5 @@ int main(int argc, char** argv) {
                   << " h2=" << n_h2_out
                   << " circular=" << asm_out.n_circular << "\n";
         return 0;
-        }
-        }
     }
-
-
-    if (wants_long_read_output()) return 2;
-    // -------------------------------------------------------------------------
-    // Branch 2: Long-Read, Trio/Duo Phased & Unlabeled Hybrid Streams
-    //   Stage A: Canonical load + Unsupervised EM+BIC Regime Mixture (zero flags)
-    //   Stage A2: Optional Exact Trio/Duo Canonical k=31 Hap-Mer Spectrum (0/1/2 parents)
-    //   Stage B: 2-Round Haplotype-Aware Read Error Correction (Windowed DAG POA)
-    //   Stage C: Containment-First High-Depth Phased String Graph + Trio/Duo Locking
-    //   Stage D: Haplotype-Partitioned Windowed DAG POA Contig Polishing + Hap1/Hap2 Output
-    // -------------------------------------------------------------------------
-    auto raw_reads = load_canonical_reads(fq1, fq2);
-    if (raw_reads.empty()) {
-        std::ofstream ofs(out_fa);
-        if (!out_hap1.empty()) { std::ofstream h1(out_hap1); }
-        if (!out_hap2.empty()) { std::ofstream h2(out_hap2); }
-        if (!out_gfa.empty()) write_gfa1(out_gfa, {});
-        return 0;
-    }
-
-    RegimeMixture raw_mix = fit_regime_mixture(raw_reads);
-    std::cerr << "[CARINA] Loaded " << raw_reads.size() << " reads in " << std::fixed
-              << std::setprecision(2) << elapsed() << "s | EM+BIC regimes M=" << raw_mix.M << "\n";
-    for (const auto& rp : raw_mix.regimes) {
-        std::cerr << "  Regime " << rp.id << ": n=" << rp.count
-                  << " meanL=" << std::setprecision(0) << rp.mean_len
-                  << " meanQ=" << std::setprecision(1) << rp.mean_q
-                  << " short_geom=" << (rp.is_short ? 1 : 0) << "\n";
-    }
-
-    // Stage A2: Exact Trio/Duo Canonical k=31 Hap-Mer Index (when 1 or 2 parents supplied)
-    TrioHapmerIndex hapmer_idx = build_trio_hapmer_index(raw_reads, maternal_fq, paternal_fq, n_threads);
-    const char* trio_mode_str = "proband_only";
-    if (hapmer_idx.mode == TrioMode::FULL_TRIO) trio_mode_str = "full_trio";
-    else if (hapmer_idx.mode == TrioMode::DUO_MATERNAL) trio_mode_str = "duo_maternal";
-    else if (hapmer_idx.mode == TrioMode::DUO_PATERNAL) trio_mode_str = "duo_paternal";
-    if (hapmer_idx.mode != TrioMode::NONE) {
-        std::cerr << "[CARINA-TRIO] Mode=" << trio_mode_str
-                  << " (" << std::setprecision(2) << elapsed() << "s)"
-                  << " | pat_hapmers=" << hapmer_idx.n_pat_hapmers
-                  << " mat_hapmers=" << hapmer_idx.n_mat_hapmers
-                  << " | pat_thr=[" << hapmer_idx.pat_thr.c_min << "," << hapmer_idx.pat_thr.c_max << "]"
-                  << " mat_thr=[" << hapmer_idx.mat_thr.c_min << "," << hapmer_idx.mat_thr.c_max << "]\n";
-    }
-
-    // Separate short & long indices strictly by geometric EM regime (is_short = mean_len < 1.8 * randstrobe_span;
-    // zero error-rate cutoff!) and log any < 400 bp long-regime fragments below overlap length explicitly.
-    std::vector<int> short_idx, long_idx;
-    size_t n_below_ovl = 0;
-    for (int i = 0; i < (int)raw_reads.size(); ++i) {
-        const auto& rp = raw_mix.regimes[raw_reads[i].regime];
-        if (rp.is_short) {
-            short_idx.push_back(i);
-        } else if (raw_reads[i].seq.size() >= 400) {
-            long_idx.push_back(i);
-        } else {
-            ++n_below_ovl;
-        }
-    }
-    if (n_below_ovl > 0) {
-        std::cerr << "[CARINA] Skipped " << n_below_ovl
-                  << " short fragments (< 400 bp) below long-read overlap length\n";
-    }
-
-    // Stage B: 2-Round Haplotype-Aware Windowed POA Read Error Correction on a working copy of ONLY long_idx
-    // (Avoids copying millions of short Illumina reads in hybrid inputs, and prunes saturated ultra-deep raw_reads before Stage C!)
-    std::vector<RawRead> ec_reads;
-    ec_reads.reserve(long_idx.size());
-    for (int ri : long_idx) ec_reads.push_back(raw_reads[ri]);
-    RegimeMixture ec_mix = raw_mix;
-    EcStats ec_st = correct_long_reads_poa(ec_reads, ec_mix, n_threads);
-    std::cerr << "[CARINA] Read EC (" << std::setprecision(2) << elapsed() << "s): corrected="
-              << ec_st.n_reads_corrected << " poly_r1=" << ec_st.poly_sites_r1 << " poly_r2=" << ec_st.poly_sites_r2 << "\n";
-
-    // Build templates: super-reads from short regimes (if hybrid) + error-corrected long reads
-    std::vector<Template> templates;
-    std::vector<MateHyperedge> mate_edges;
-    double est_ins_mean = 400.0, est_ins_std = 80.0;
-
-    const size_t orig_n_raw = raw_reads.size();
-    if (!short_idx.empty()) {
-        auto sr = compress_short_reads_sa_lcp(raw_reads, short_idx, raw_mix, n_threads);
-        est_ins_mean = sr.est_insert_mean;
-        est_ins_std = sr.est_insert_std;
-        int short_reg = raw_reads[short_idx[0]].regime;
-        for (int idx_s : short_idx) {
-            int rg = raw_reads[idx_s].regime;
-            if (raw_mix.regimes[rg].eps_base < raw_mix.regimes[short_reg].eps_base) short_reg = rg;
-        }
-        for (auto& st : sr.super_reads) {
-            st.regime = short_reg;
-            if (!long_idx.empty() && st.seq.size() >= 400) {
-                RawRead pr;
-                pr.seq = st.seq;
-                pr.regime = short_reg;
-                pr.h = st.h;
-                pr.flipped_canon = st.flipped_canon;
-                raw_reads.push_back(std::move(pr));
-            }
-            templates.push_back(std::move(st));
-        }
-        mate_edges = std::move(sr.mate_edges);
-    }
-
-    std::vector<int> kept_ec;
-    kept_ec.reserve(ec_reads.size());
-    for (int k = 0; k < (int)ec_reads.size(); ++k) {
-        if (ec_reads[k].seq.size() >= 400) kept_ec.push_back(k);
-    }
-    // Always compact raw_reads uniformly to retained long reads + appended hybrid Illumina super-reads
-    // before Stage C overlaps (zero 50% retention discontinuity; raw <= 300 bp short reads are already compressed)!
-    if (!kept_ec.empty()) {
-        std::vector<uint8_t> keep_raw(raw_reads.size(), 0);
-        for (int k : kept_ec) keep_raw[long_idx[k]] = 1;
-        for (size_t i = orig_n_raw; i < raw_reads.size(); ++i) keep_raw[i] = 1;
-        std::vector<RawRead> pruned_raw;
-        pruned_raw.reserve((raw_reads.size() - orig_n_raw) + kept_ec.size());
-        for (size_t i = 0; i < raw_reads.size(); ++i) {
-            if (keep_raw[i]) pruned_raw.push_back(std::move(raw_reads[i]));
-        }
-        raw_reads.swap(pruned_raw);
-    }
-    size_t base_id = templates.size();
-    templates.resize(base_id + kept_ec.size());
-    #pragma omp parallel for num_threads(n_threads) schedule(static)
-    for (int j = 0; j < (int)kept_ec.size(); ++j) {
-        int k = kept_ec[j];
-        Template tm;
-        tm.seq = std::move(ec_reads[k].seq);
-        tm.rle = rle_encode(tm.seq);
-        tm.regime = ec_reads[k].regime;
-        tm.err_rate = std::min(ec_mix.regimes[tm.regime].eps_base, 0.005);
-        tm.rle_err_rate = std::min(ec_mix.regimes[tm.regime].eps_rle, 0.004);
-        tm.hp_sigma = ec_mix.regimes[tm.regime].hp_sigma;
-        tm.weight = 1.0;
-        tm.support_reads = 1;
-        tm.is_superread = false;
-        tm.flipped_canon = ec_reads[k].flipped_canon;
-        tm.h = ec_reads[k].h;
-        templates[base_id + j] = std::move(tm);
-    }
-    ec_reads.clear();
-    ec_reads.shrink_to_fit();
-    for (int i = 0; i < (int)templates.size(); ++i) templates[i].id = i;
-
-    // Stage C: Containment-First High-Depth Phased String Graph + Trio/Duo Hap-Mer Cross-Cutting
-    auto [overlaps, phase] = carina_v02::discover_contained_overlaps_and_phase(templates, ec_mix, n_threads, 70);
-    int n_trio_cuts = 0;
-    std::vector<double> template_hap_llr;
-    if (hapmer_idx.mode != TrioMode::NONE) {
-        template_hap_llr = apply_trio_hapmer_phasing(templates, overlaps, phase, hapmer_idx, n_threads, n_trio_cuts);
-        std::cerr << "[CARINA-TRIO] Applied hap-mer edge phasing: extra_cross_hap_cuts=" << n_trio_cuts << "\n";
-    }
-
-    std::array<int, 8> kh = {0};
-    for (int k : phase.k_loc) if (k >= 1 && k < 8) kh[k]++;
-    std::cerr << "[CARINA] Contained-Overlaps & Phasing (" << std::setprecision(2) << elapsed()
-              << "s): ovls=" << overlaps.size()
-              << " cross_cut=" << phase.n_cross_hap_cut
-              << " chim=" << phase.n_chimeras_cut
-              << " K=[1:" << kh[1] << ",2:" << kh[2] << ",3:" << kh[3] << ",4:" << kh[4] << "]\n";
-
-    carina_v02::PhasedGraphOptions gopts;
-    gopts.n_threads = n_threads;
-    gopts.seed_sat_cap = 70;
-    auto [contigs, gstats] = carina_v02::assemble_phased_string_graph(
-        templates, overlaps, phase, mate_edges, est_ins_mean, est_ins_std, gopts,
-        template_hap_llr.empty() ? nullptr : &template_hap_llr);
-
-    std::cerr << "[CARINA] Phased String Graph (" << std::setprecision(2) << elapsed()
-              << "s): active=" << gstats.n_active_templates
-              << " non_cont=" << gstats.n_non_contained
-              << " ctgs=" << gstats.n_final_contigs
-              << " circ=" << gstats.n_circular << "\n";
-
-    overlaps.clear(); overlaps.shrink_to_fit();
-    templates.clear(); templates.shrink_to_fit();
-
-    // Stage D: Haplotype-Partitioned Windowed DAG POA Contig Polishing using original raw_reads
-    if (!contigs.empty()) {
-        PolishPoaStats pst = polish_contigs_poa(contigs, raw_reads, raw_mix, n_threads, 2);
-        std::cerr << "[CARINA] Windowed POA Polish (" << std::setprecision(2) << elapsed()
-                  << "s): windows=" << pst.windows_polished << " changed=" << pst.bases_changed << "\n";
-    }
-
-    // Write deterministic combined FASTA & GFA v1.0
-    write_contigs_fasta(out_fa, contigs);
-    if (!out_gfa.empty()) write_gfa1(out_gfa, contigs);
-
-    // Optional diploid haplotype-partitioned FASTAs (hap1 = paternal/H1, hap2 = maternal/H2)
-    DiploidPartition dip;
-    if (!out_hap1.empty() || !out_hap2.empty()) {
-        dip = partition_diploid_haplotypes(contigs, hapmer_idx);
-        if (!out_hap1.empty()) write_contigs_fasta(out_hap1, dip.hap1);
-        if (!out_hap2.empty()) write_contigs_fasta(out_hap2, dip.hap2);
-        std::cerr << "[CARINA] Diploid partition: hap1_ctgs=" << dip.hap1.size()
-                  << " hap2_ctgs=" << dip.hap2.size()
-                  << " (pat=" << dip.n_pat_assigned << ", mat=" << dip.n_mat_assigned
-                  << ", hom_shared=" << dip.n_hom_shared << ")\n";
-    }
-
-    int final_circ = 0;
-    for (const auto& c : contigs) if (c.is_circular) ++final_circ;
-    double total_s = elapsed();
-    if (!out_stats.empty()) {
-        std::ofstream sfs(out_stats);
-        sfs << std::fixed << std::setprecision(5);
-        sfs << "{\n"
-            << "  \"mode\": \"unified_ec_phased_graph_poa\",\n"
-            << "  \"trio_mode\": \"" << trio_mode_str << "\",\n"
-            << "  \"pat_hapmers\": " << hapmer_idx.n_pat_hapmers << ",\n"
-            << "  \"mat_hapmers\": " << hapmer_idx.n_mat_hapmers << ",\n"
-            << "  \"trio_cross_hap_cuts\": " << n_trio_cuts << ",\n"
-            << "  \"hap1_contigs\": " << dip.hap1.size() << ",\n"
-            << "  \"hap2_contigs\": " << dip.hap2.size() << ",\n"
-            << "  \"hom_shared_contigs\": " << dip.n_hom_shared << ",\n"
-            << "  \"regimes_M\": " << raw_mix.M << ",\n"
-            << "  \"n_contigs\": " << contigs.size() << ",\n"
-            << "  \"n_circular\": " << final_circ << ",\n"
-            << "  \"n_chimeras_cut\": " << phase.n_chimeras_cut << ",\n"
-            << "  \"elapsed_s\": " << total_s << ",\n"
-            << "  \"regimes\": [\n";
-        for (int m = 0; m < (int)raw_mix.regimes.size(); ++m) {
-            const auto& rp = raw_mix.regimes[m];
-            sfs << "    {\"id\": " << rp.id << ", \"count\": " << rp.count
-                << ", \"mean_len\": " << std::setprecision(1) << rp.mean_len
-                << ", \"mean_q\": " << rp.mean_q
-                << ", \"eps_rle\": " << std::setprecision(5) << rp.eps_rle
-                << ", \"phi_bb\": " << rp.phi_bb << "}"
-                << (m + 1 < (int)raw_mix.regimes.size() ? "," : "") << "\n";
-        }
-        sfs << "  ]\n}\n";
-    }
-    std::cerr << "[CARINA] Done in " << std::setprecision(2) << total_s
-              << "s | contigs=" << contigs.size() << " circular=" << final_circ << "\n";
-    return 0;
 }

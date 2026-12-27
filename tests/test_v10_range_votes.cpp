@@ -12,8 +12,9 @@
 #include <vector>
 
 using namespace carina::v10::detail;
-using Run = std::tuple<size_t, unsigned, unsigned, unsigned>;
+using Run = std::tuple<size_t, unsigned, unsigned>;
 using Ins = std::tuple<size_t, unsigned, unsigned, std::string, std::vector<uint16_t>>;
+using carina::v10::AlnPiece;
 
 struct Alignment {
     int u_beg, u_end, v_beg;
@@ -25,7 +26,9 @@ int main() {
     std::mt19937 rng(13);
     carina::RLESeq ref;
     for (size_t i = 0; i < n; ++i) {
-        ref.bases += carina::code2base((uint8_t)(rng() % 4));
+        char b = carina::code2base((uint8_t)(rng() % 4));
+        while (i > 0 && b == ref.bases.back()) b = carina::code2base((uint8_t)(rng() % 4));
+        ref.bases += b;
         ref.runs.push_back((i % 97 == 0) ? 65000 : 1 + rng() % 11);
     }
     std::vector<ColVote> expected(n);
@@ -35,45 +38,50 @@ int main() {
     std::vector<VoteMap> workers(7);
     const size_t origin = 3;
 
-    // Plain scalar reference: visit every aligned token, never represent defaults.
-    auto emit = [&](const Alignment& a, const carina::RLESeq& read, uint8_t neg, uint8_t w) {
-        route_votes(workers[rng() % workers.size()], origin, ref, read, a, neg, w, 128);
+    // Plain scalar reference: visit every run in every piece of an alignment, never represent defaults.
+    size_t n_joined = 0, n_split = 0;
+    auto emit = [&](const Alignment& a, const carina::RLESeq& read, uint8_t w) {
+        route_votes(workers[rng() % workers.size()], origin, ref, read, a, w, 128);
         for (int b = a.u_beg / 16; b <= (a.u_end - 1) / 16; ++b)
             cov[b] = (uint8_t)std::min(8, 1 + cov[b]);
         if (!w) return;
+        const int m = (int)read.bases.size();
         auto count = [w](uint16_t& x) { x = (uint16_t)std::min(65000, x + w); };
-        size_t i = a.u_beg, j = a.v_beg;
-        for (auto op : a.cigar) {
-            const size_t len = op >> 2;
-            if ((op & 3) == 1) {
-                if (i && i < n && len && len <= 128 && j >= 2 && j + len + 2 <= read.bases.size()) {
-                    std::vector<uint16_t> runs(read.runs.begin() + j, read.runs.begin() + j + len);
-                    ins.emplace_back(i, neg, w, read.bases.substr(j, len), runs);
-                }
-                j += len;
-            } else if ((op & 3) == 2) {
-                for (size_t k = 0; k < len; ++k, ++i)
-                    count(neg ? expected[i].del_n : expected[i].del_p);
-            } else {
-                for (size_t k = 0; k < len; ++k, ++i, ++j) {
-                    if (j < 2 || j + 2 >= read.bases.size()) continue;
-                    const uint8_t b = carina::base2code(read.bases[j]);
-                    auto& v = expected[i];
-                    count((neg ? v.bn : v.bp)[b]);
-                    if (read.bases[j] == ref.bases[i]) {
-                        const uint16_t rl = read.runs[j];
-                        const int bin = std::min<int>(11, rl) - 1;
-                        if (!rl || bin < 0 || bin >= 11) throw std::logic_error("test histogram index");
-                        count((neg ? v.rhn : v.rhp)[bin]);
-                        if (rl >= 11) longs.emplace_back(i, std::min<int>(rl, 65000), neg, w);
-                    }
-                }
+        auto inner = [&](int from, int to) { return from >= 2 && to + 2 < m; }; // not at an end of the read
+        auto show = [&](size_t i, char base, int run) {
+            auto& v = expected[i];
+            count(v.base[carina::base2code(base)]);
+            if (base != ref.bases[i]) return;
+            if (run < 1) throw std::logic_error("test histogram index");
+            const int bin = std::min(11, run) - 1; // apart: g++ 13 reads the temporary unset in one branch of the conditional
+            count(v.run[bin]);
+            if (run >= 11) longs.emplace_back(i, std::min(run, 65000), w);
+        };
+        auto lose = [&](size_t i) { count(expected[i].lost); };
+        auto gain = [&](int i, int j, int len, unsigned first) {
+            if (i > 0 && i < (int)n && len <= 128 && inner(j, j + len - 1)) ins.emplace_back(i, w, first, read.bases.substr(j, len), std::vector<uint16_t>(read.runs.begin() + j, read.runs.begin() + j + len));
+        };
+        std::vector<AlnPiece> pieces;
+        carina::v10::pieces_of(ref, read, a, pieces);
+        int i = a.u_beg;
+        for (const auto& p : pieces) {
+            if (p.u != i) throw std::logic_error("test pieces");
+            const bool lone = p.kind == AlnPiece::kSplit;
+            if (p.kind == AlnPiece::kAdded) { gain(p.u, p.v, p.n, 0u); continue; }
+            for (int k = 0; k < (lone ? 1 : p.n); ++k, ++i) {
+                if (p.kind == AlnPiece::kLost) { lose(i); continue; }
+                if (p.kind == AlnPiece::kAligned) { if (inner(p.v + k, p.v + k)) show(i, read.bases[p.v + k], read.runs[p.v + k]); continue; }
+                if (!inner(p.v, p.v + (lone ? p.n - 1 : 0))) continue;
+                if (lone) { show(i, read.bases[p.v], carina::v10::split_length(read, p)); gain(i + 1, p.v + 1, p.n - 1, read.runs[p.v]); ++n_split; continue; }
+                const auto [longest, run] = carina::v10::joined_length(ref, read, p); // every run that the read has as one with others is as long as it is, but for one
+                if (p.replaced || ref.bases[i] == read.bases[p.v]) show(i, read.bases[p.v], k == longest ? run : ref.runs[i]); else lose(i);
+                ++n_joined;
             }
         }
-        if (i != (size_t)a.u_end) throw std::logic_error("test CIGAR span");
+        if (i != a.u_end) throw std::logic_error("test CIGAR span");
     };
 
-    emit({0, (int)n, 0, {(uint32_t)n << 2}}, ref, 1, 9);
+    emit({0, (int)n, 0, {(uint32_t)n << 2}}, ref, 9);
     for (int k = 0; k < 14000; ++k) {
         const size_t left = k < 10000 ? kVoteTile - 19 : rng() % (n - 140);
         const unsigned gap = rng() % 3, ins_len = 1 + rng() % 130;
@@ -89,12 +97,25 @@ int main() {
         for (unsigned i = 0; i < ins_len; ++i) copy(i);
         for (size_t i = 0; i < 64; ++i) copy(left + 19 + gap + i);
         for (unsigned i = 0; i < 1 + (unsigned)(k & 3); ++i) copy(i);
-        emit(a, read, k & 1, k < 10000 ? 16 : (uint8_t)(rng() % 17));
+        emit(a, read, k < 10000 ? 16 : (uint8_t)(rng() % 17));
+    }
+    for (int k = 0; k < 4000; ++k) { // one base more within a run
+        const size_t p = k < 1000 ? kVoteTile - 1 + (size_t)(k & 1) : 20 + rng() % (n - 70);
+        if (ref.runs[p] < 2) continue;
+        carina::RLESeq read;
+        auto put = [&](char b, unsigned run) { read.bases += b; read.runs.push_back((uint16_t)run); };
+        for (size_t i = p - 20; i < p; ++i) put(ref.bases[i], ref.runs[i]);
+        const unsigned first = 1 + rng() % (ref.runs[p] - 1u);
+        put(ref.bases[p], first);
+        put(carina::code2base((uint8_t)((carina::base2code(ref.bases[p]) + 1 + rng() % 3) % 4)), 1);
+        put(ref.bases[p], ref.runs[p] - first);
+        for (size_t i = p + 1; i <= p + 40; ++i) put(ref.bases[i], ref.runs[i]);
+        emit({(int)p - 20, (int)p + 41, 0, {21u << 2, (2u << 2) | 1u, 40u << 2}}, read, (uint8_t)(1 + rng() % 16));
     }
     // The last base before the boundary and a trailing insertion on the far
     // side are handled by separate tiles. Zero-weight alignments count in depth.
-    emit({(int)kVoteTile - 8, (int)kVoteTile, 2, {32, 5}}, ref, 0, 13);
-    emit({(int)n - 4, (int)n, 0, {16}}, ref, 0, 0);
+    emit({(int)kVoteTile - 8, (int)kVoteTile, 2, {32, 5}}, ref, 13);
+    emit({(int)n - 4, (int)n, 0, {16}}, ref, 0);
     VoteSweep s;
     for (size_t offset = 0; offset < n; offset += kVoteTile) {
         s.reset(std::min<size_t>(kVoteTile, n - offset), true);
@@ -110,18 +131,19 @@ int main() {
                 return 1;
             }
         }
-        for (const auto& v : s.long_runs) observed.emplace_back(v.pos_key, v.rl, v.pneg, v.wq);
+        for (const auto& v : s.long_runs) observed.emplace_back(v.pos_key, v.rl, v.wq);
         for (const auto& x : s.ins.obs) {
             std::string bases;
             for (size_t i = 0; i < x.len; ++i) bases += carina::code2base(s.ins.bases[x.tok_off + i]);
             auto first = s.ins.runs.begin() + x.tok_off;
-            received.emplace_back(x.pos_key, x.pneg, x.wq, bases, std::vector<uint16_t>(first, first + x.len));
+            received.emplace_back(x.pos_key, x.wq, x.first, bases, std::vector<uint16_t>(first, first + x.len));
         }
     }
     std::sort(longs.begin(), longs.end()); std::sort(observed.begin(), observed.end());
     std::sort(ins.begin(), ins.end()); std::sort(received.begin(), received.end());
     if (longs != observed || ins != received) throw std::runtime_error("range event mismatch");
-    std::cout << n << " columns, " << ins.size() << " insertions, " << longs.size() << " long runs: exact\n";
+    if (n_joined < 100 || n_split < 100) throw std::runtime_error("too few gaps within a run: " + std::to_string(n_joined) + " " + std::to_string(n_split));
+    std::cout << n << " columns, " << ins.size() << " insertions, " << longs.size() << " long runs, " << n_joined << " runs in one, " << n_split << " runs split: exact\n";
 
     // Multi-group routing & cid_hint_valid invalidation regression test (forced 20,000-token groups
     // with intentional orientation-flipping edge edits across rounds, verified at 1t and 2t!).

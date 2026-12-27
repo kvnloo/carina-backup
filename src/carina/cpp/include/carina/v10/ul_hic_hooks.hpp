@@ -1342,6 +1342,7 @@ inline bool align_hic_to_graph(
     }
 
     ev.n_hic_contact_edges_raw = hook_detail::undirected_edges(merged_pairs);
+    ev.hic_raw_contacts = ev.hic_contacts;
     std::vector<UnitigPairVote> scored;
     hook_detail::estimate_hic_trans_rate(view, ev.hic_contacts, &scored);
     ev.hic_contacts.swap(scored);
@@ -1585,6 +1586,7 @@ inline bool phase_haplotypes_with_hic(
     st.e_hic_global = evidence.trans;
     st.z_score = evidence.max_z;
     st.signal_passed = evidence.components != 0;
+    if (!st.signal_passed) return finish_ok();
     const auto assignment = origin::fit(initial, origin::ordered(graph));
     if (assignment.sign == initial) return finish_ok();
 

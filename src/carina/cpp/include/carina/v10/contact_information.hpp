@@ -96,21 +96,28 @@ struct Geometry {
     std::vector<std::vector<Edge>> path;
 
     template<class Adjacency>
-    Geometry(const UnitigGraphView& view, const Adjacency& ordered)
+    Geometry(const UnitigGraphView& view, const Adjacency& ordered,
+             const std::vector<std::pair<size_t, size_t>>& allelic_sisters = {})
         : n(view.unitigs.size()), block(n,n), region(n,n), sign(n), path(n) {
-        std::vector<uint8_t> single(n);
+        std::vector<uint8_t> single(n), two_n(n);
         std::vector<uint64_t> length(n);
         for (const auto& u : view.unitigs) {
             single.at(u.id) = u.copy_class == CopyClass::ONE_N;
-            length.at(u.id) = u.seq.size();
+            two_n.at(u.id) = u.copy_class == CopyClass::TWO_N;
+            length.at(u.id) = u.seq.empty() ? (uint64_t)std::max<int64_t>(0, u.est_bp) : (uint64_t)u.seq.size();
         }
         std::vector<std::vector<size_t>> other(n);
         for (size_t i = 0, j; i < ordered.size(); i = j) {
             j = i+1;
             while (j < ordered.size() && ordered[j].from_ou == ordered[i].from_ou) ++j;
-            if (j-i != 2) continue;
+            if (j-i != 2 || !two_n.at((size_t)(ordered[i].from_ou >> 1))) continue;
             const size_t u = ordered[i].to_ou >> 1, v = ordered[i+1].to_ou >> 1;
             if (u != v && single[u] && single[v]) {
+                other[u].push_back(v); other[v].push_back(u);
+            }
+        }
+        for (const auto& [u, v] : allelic_sisters) {
+            if (u < n && v < n && u != v && single[u] && single[v]) {
                 other[u].push_back(v); other[v].push_back(u);
             }
         }

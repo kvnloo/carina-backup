@@ -1,3 +1,4 @@
+#include "parent_rows.hpp"
 #include "carina/v10/types.hpp"
 #include "carina/v10/hpc_seed.hpp"
 #include "carina/v10/ovl_graph.hpp"
@@ -9,6 +10,7 @@
 #include <map>
 #include <cassert>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <random>
@@ -24,7 +26,7 @@ static uint64_t settle(std::vector<ContigT>& contigs, const carina_ext::PackedRe
     uint64_t bp = 0;
     std::vector<std::string> before;
     for (const auto& c : contigs) { bp += c.seq.size(); before.push_back(c.seq); }
-    carina::v10::settle_on_likeliest_reads(contigs, reads, nullptr, carina::v10::count_read_kmers(reads, bp, err_rate, n_threads), err_rate, n_threads);
+    carina::v10::settle_on_likeliest_reads(contigs, reads, nullptr, carina::v10::count_read_kmers({&reads}, bp, err_rate, n_threads), err_rate, n_threads);
     uint64_t changed = 0;
     for (size_t i = 0; i < contigs.size(); ++i) changed += contigs[i].seq != before[i];
     return changed;
@@ -66,6 +68,49 @@ static bool test_edit_distance_is_exact() {
     return ok;
 }
 
+// The path found 64 cells at a time is that of the plain table, also if the table is computed in parts.
+static bool test_edit_path_is_exact() {
+    std::mt19937_64 rng(5);
+    detail::EditDistance distance;
+    detail::EditPath whole, in_parts(1);
+    auto plain = [](const std::string& a, const std::string& b) {
+        const size_t n = a.size(), m = b.size();
+        std::vector<int> d((n + 1) * (m + 1));
+        auto at = [&](size_t i, size_t j) -> int& { return d[i * (m + 1) + j]; };
+        for (size_t i = 0; i <= n; ++i) for (size_t j = 0; j <= m; ++j) at(i, j) = i == 0 ? (int)j : j == 0 ? (int)i : std::min({at(i - 1, j - 1) + (a[i - 1] != b[j - 1]), at(i - 1, j) + 1, at(i, j - 1) + 1});
+        std::string way;
+        for (size_t i = n, j = m; i > 0 || j > 0; ) {
+            if (i > 0 && j > 0 && at(i, j) == at(i - 1, j - 1) + (a[i - 1] != b[j - 1])) { way += '='; --i; --j; }
+            else if (i > 0 && at(i, j) == at(i - 1, j) + 1) { way += '-'; --i; }
+            else { way += '+'; --j; }
+        }
+        return way;
+    };
+    int wrong = 0;
+    for (int t = 0; t < 3000; ++t) {
+        const size_t len = t < 30 ? (size_t)t % 6 : rng() % (t % 5 == 4 ? 700 : 150);
+        const uint64_t err = rng() % 60;
+        std::string a, b;
+        for (size_t i = 0; i < len; ++i) a += t % 4 == 1 ? "AG"[i % 2] : "ACGT"[rng() % 4];
+        for (const char c : a) {
+            const uint64_t u = rng() % 300;
+            if (u < err) continue;
+            if (u < 2 * err) b += "ACGT"[rng() % 4];
+            b += u >= 300 - err ? "ACGT"[rng() % 4] : c;
+        }
+        if (t % 3 == 0) b.insert(rng() % (b.size() + 1), t % 2 ? a.substr(0, rng() % 300) : std::string(rng() % 500, 'A'));
+        if (t % 7 == 0) std::swap(a, b);
+        const std::string want = plain(a, b);
+        for (auto* path : {&whole, &in_parts}) {
+            std::string way;
+            path->backwards(a, b, distance(a, b), [&](detail::EditPath::Step s) { way += "=-+"[s]; });
+            wrong += way != want;
+        }
+    }
+    std::cout << "[edit_path] wrong=" << wrong << " of 6000 -> " << (wrong == 0 ? "PASS" : "FAIL") << "\n";
+    return wrong == 0;
+}
+
 // Reads that fit a diverged copy far worse than the place they come from (by more nats than e^x can hold) repair it.
 static bool test_certain_reads_repair(const std::string& dir) {
     std::mt19937_64 rng(11);
@@ -88,7 +133,7 @@ static bool test_certain_reads_repair(const std::string& dir) {
         }
     }
     if (!reads.finalize_and_mmap(false)) return false;
-    std::vector<carina::ContigOut> contigs(2);
+    std::vector<carina::v10::ContigRecord> contigs(2);
     contigs[0].seq = carina::canonicalize_contig(draft, false);
     contigs[1].seq = carina::canonicalize_contig(b, false);
     settle(contigs, reads, 2);
@@ -152,8 +197,41 @@ static bool test_banded_alignment_is_optimal() {
     return wrong == 0 && n > 3000;
 }
 
+// Where a contig begins or ends with what a single read shows, that goes as far as other reads do not confirm it. The rest stays, and so
+// does all of a contig where the sample holds hardly more than one read of every place.
+static bool test_unconfirmed_ends_are_cut(const std::string& dir) {
+    bool good = true;
+    for (const int others : {14, 0}) {
+        std::mt19937_64 rng(11);
+        std::string genome, wrong;
+        while (genome.size() < 20000) genome += "ACGT"[rng() % 4];
+        wrong = genome;
+        for (const size_t p : {100u, 300u, 450u, 700u}) wrong[p] = "ACGT"[(std::string("ACGT").find(genome[p]) + 1) % 4];
+        carina_ext::PackedReadStore reads;
+        if (!reads.open_for_write(dir + "/ends.2bit", true)) return false;
+        auto add = [&](const std::string& s) { reads.append_seq(s, 30.0f, 0u, false, carina_ext::fast_hash_seq128(s), 0u); };
+        add(wrong.substr(0, 12000));
+        if (others == 0) add(genome.substr(11000));
+        for (int k = 0; k < others; ++k) add(genome.substr(800 + 10 * (size_t)k));
+        if (!reads.finalize_and_mmap(false)) return false;
+        std::vector<carina::v10::ContigRecord> contigs(1);
+        contigs[0].seq = carina::canonicalize_contig(wrong, false);
+        const auto support = carina::v10::count_read_kmers({&reads}, 20000, 0.002, 2);
+        const uint64_t cut = carina::v10::cut_unconfirmed_ends(contigs, support, carina::v10::settle_on_likeliest_reads(contigs, reads, nullptr, support, 0.002, 2), 2);
+        const std::string& s = contigs[0].seq;
+        if (s.size() + cut != 20000) return false;
+        const size_t at = std::min(genome.find(s), carina::revcomp(genome).find(s));
+        const bool as_expected = others ? at != std::string::npos && s.size() >= 19200 && s.size() < 19300 : s == carina::canonicalize_contig(wrong, false);
+        std::cout << "[unconfirmed_ends] beside " << others << " reads: " << s.size() << " bases of 20000 -> " << (as_expected ? "PASS" : "FAIL") << "\n";
+        good &= as_expected;
+    }
+    return good;
+}
+
 int main(int argc, char** argv) {
+    { const char* tmp = std::getenv("CARINA_TEST_TMP"); if (!test_unconfirmed_ends_are_cut(tmp && tmp[0] ? tmp : ".")) return 1; }
     if (!test_edit_distance_is_exact()) return 1;
+    if (!test_edit_path_is_exact()) return 1;
     if (!test_banded_alignment_is_optimal()) return 1;
     { const char* tmp = std::getenv("CARINA_TEST_TMP"); if (!test_certain_reads_repair(tmp && tmp[0] ? tmp : ".")) return 1; }
     const bool check_post_fix = true; (void)argc; (void)argv;
@@ -284,7 +362,7 @@ int main(int argc, char** argv) {
     // Note: keep read 0 & 1 away from voting bad_base by setting raw_store? Actually only 2 reads
     // carry bad_base vs 16 kids carrying true_base -> 16/18 = 88.9% >= 2/3, flips cleanly!
     // Mark circular so terminal trimming and reverse-complement flipping stay inactive here.
-    std::vector<carina::ContigOut> ctgs(1);
+    std::vector<carina::v10::ContigRecord> ctgs(1);
     ctgs[0].seq = draft;
     ctgs[0].is_circular = true; // prevents terminal trim and canonicalization flip
     std::vector<ContigLayout> lays(1);
@@ -389,7 +467,7 @@ int main(int argc, char** argv) {
             ps.append_seq(rs, 30.0f, 0u, (i & 1) != 0, h, 0u);
         }
         if (!(ps.finalize_and_mmap(false))) { std::cerr << "assertion failed: " << "\n"; return 1; }
-        std::vector<carina::ContigOut> pctgs(1);
+        std::vector<carina::v10::ContigRecord> pctgs(1);
         pctgs[0].seq = carina::canonicalize_contig(draft_a, false);
         pctgs[0].is_circular = false;
         std::vector<uint32_t> bc(12, 0u);
@@ -476,7 +554,7 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < 40; ++i) add(rand_hpfree(1200, 9000 + (uint64_t)i), (i & 1) != 0, UINT32_MAX, 128u);
             }
             if (!rs.finalize_and_mmap(false)) { std::cerr << lbl << " fin fail\n"; return false; }
-            std::vector<carina::ContigOut> ctgs(2);
+            std::vector<carina::v10::ContigRecord> ctgs(2);
             ctgs[0].seq = carina::canonicalize_contig(draft1, false); ctgs[0].is_circular = false;
             ctgs[1].seq = carina::canonicalize_contig(h2, false); ctgs[1].is_circular = false;
             settle(ctgs, rs, 2);
@@ -495,12 +573,11 @@ int main(int argc, char** argv) {
                       << " -> " << (ok ? "PASS" : "FAIL") << "\n";
             return ok;
         };
-        ok_dip &= run_case("poa_dip_1own_25sis", hap1_err, 1, 0u, 255u, 25, 1u, 255u, false, false, false);
+        // Two reads that agree are no error, whatever all others show. (One may be: errors come in groups.)
+        ok_dip &= run_case("poa_dip_2own_25sis", hap1_err, 2, 0u, 255u, 25, 1u, 255u, false, false, false);
         ok_dip &= run_case("poa_dip_10h1_14h2_ambig", hap1_err, 10, 0u, 128u, 14, 1u, 128u, false, false, false);
-        // Known limit: without any flanking SNP within +/-16 kb and with tied bq=128, a 1x true
-        // allele is indistinguishable from a singleton sequencing error under max_bad_c=1.
-        ok_dip &= run_case("poa_dip_1x_true_het", hap1, 1, 0u, 128u, 16, 1u, 128u, true, true, false);
-        ok_dip &= run_case("poa_dip_1x_true_het_with_err", hap1, 1, 0u, 128u, 16, 1u, 128u, true, true, true);
+        ok_dip &= run_case("poa_dip_2x_true_het", hap1, 2, 0u, 128u, 16, 1u, 128u, true, true, false);
+        ok_dip &= run_case("poa_dip_2x_true_het_with_err", hap1, 2, 0u, 128u, 16, 1u, 128u, true, true, true);
     }
 
     // In-shadow het SNP 12 bp from a 1-bp draft error, linked by a single flanking het SNP:
@@ -537,7 +614,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 12; ++i) add(h1, (i & 1) != 0, h1_bc, h1_bq);
         for (int i = 0; i < 18; ++i) add(h2, (i & 1) != 0, 1u, h2_bq);
         if (!rs.finalize_and_mmap(false)) return 1;
-        std::vector<carina::ContigOut> ctgs(2);
+        std::vector<carina::v10::ContigRecord> ctgs(2);
         ctgs[0].seq = carina::canonicalize_contig(d1, false); ctgs[0].is_circular = false;
         ctgs[1].seq = carina::canonicalize_contig(h2, false); ctgs[1].is_circular = false;
         settle(ctgs, rs, 2);
@@ -581,7 +658,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 12; ++i) add_r(r_c1, (i & 1) != 0);
         for (int i = 0; i < 20; ++i) add_r(r_c2, (i & 1) != 0);
         if (!rs.finalize_and_mmap(false)) return 1;
-        std::vector<carina::ContigOut> ctgs(1);
+        std::vector<carina::v10::ContigRecord> ctgs(1);
         ctgs[0].seq = carina::canonicalize_contig(ctg_draft, false); ctgs[0].is_circular = false;
         settle(ctgs, rs, 2, 0.002);
         const std::string want = carina::canonicalize_contig(ctg_true, false);
@@ -622,7 +699,7 @@ int main(int argc, char** argv) {
             bc.push_back(0u); bq.push_back(255u);
         }
         if (!rs.finalize_and_mmap(false)) return 1;
-        std::vector<carina::ContigOut> ctgs(1);
+        std::vector<carina::v10::ContigRecord> ctgs(1);
         ctgs[0].seq = carina::canonicalize_contig(draft, false); ctgs[0].is_circular = false;
         settle(ctgs, rs, 2, 0.002);
         const std::string want = carina::canonicalize_contig(truth, false);
@@ -655,7 +732,7 @@ int main(int argc, char** argv) {
         add(core_t); // 1x true allele (c == 1)
         for (int i = 0; i < 6; ++i) add(core_s); // 6x sister allele (total ~10.5 kb / 331.5 kb = 0.0317)
         if (!rs.finalize_and_mmap(false)) return 1;
-        std::vector<carina::ContigOut> ctgs(2);
+        std::vector<carina::v10::ContigRecord> ctgs(2);
         const std::string init0 = carina::canonicalize_contig(core_t, false);
         ctgs[0].seq = init0; ctgs[0].is_circular = false;
         ctgs[1].seq = pad_ctg; ctgs[1].is_circular = false;
@@ -692,7 +769,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 14; ++i) add(h1, (i & 1) != 0, 0u, 85u);
         for (int i = 0; i < 10; ++i) add(h2, (i & 1) != 0, 2u, 85u);
         if (!rs.finalize_and_mmap(false)) return 1;
-        std::vector<carina::ContigOut> ctgs(3);
+        std::vector<carina::v10::ContigRecord> ctgs(3);
         ctgs[0].seq = carina::canonicalize_contig(d1, false); ctgs[0].is_circular = false;
         ctgs[1].seq = carina::canonicalize_contig(h2, false); ctgs[1].is_circular = false;
         ctgs[2].seq = rand_hpfree(1500, 6009); ctgs[2].is_circular = false;
@@ -741,7 +818,7 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < 4; ++i) add(h2.substr(13500, 1000), (i & 1) != 0, 1u, 255u);
             }
             if (!rs.finalize_and_mmap(false)) return 1;
-            std::vector<carina::ContigOut> ctgs(2);
+            std::vector<carina::v10::ContigRecord> ctgs(2);
             ctgs[0].seq = carina::canonicalize_contig(d1, false); ctgs[0].is_circular = false;
             ctgs[1].seq = carina::canonicalize_contig(h2, false); ctgs[1].is_circular = false;
             settle(ctgs, rs, 2, 0.002);
@@ -780,7 +857,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 8; ++i) add(h2.substr(2000, 3500), (i & 1) != 0, 0u, 200u);
         for (int i = 0; i < 6; ++i) add(h2.substr(500, 5000), (i & 1) != 0, 1u, 255u);
         if (!rs.finalize_and_mmap(false)) return 1;
-        std::vector<carina::ContigOut> ctgs(2);
+        std::vector<carina::v10::ContigRecord> ctgs(2);
         ctgs[0].seq = carina::canonicalize_contig(d1, false); ctgs[0].is_circular = false;
         ctgs[1].seq = carina::canonicalize_contig(h2, false); ctgs[1].is_circular = false;
         settle(ctgs, rs, 2, 0.002);
@@ -842,7 +919,7 @@ int main(int argc, char** argv) {
                     for (int i = 0; i < 8; ++i) add(h2.substr(mid - 1500, 3000), 0u, 200u);
                 }
                 if (!rs.finalize_and_mmap(false)) return 1;
-                std::vector<carina::ContigOut> ctgs(2);
+                std::vector<carina::v10::ContigRecord> ctgs(2);
                 const std::string d_in = rev_ctg ? carina::revcomp_keep_n(draft) : draft;
                 const std::string h1_in = rev_ctg ? carina::revcomp_keep_n(h1) : h1;
                 ctgs[0].seq = d_in; ctgs[0].is_circular = false;
@@ -900,7 +977,7 @@ int main(int argc, char** argv) {
             for (int i = 0; i < 20; ++i) add(h2.substr(mid - 3000, 5000), 1u, 255u);
             for (int i = 0; i < nd; ++i) add(h3.substr(mid - 2500, 4500), 2u, 255u);
             if (!rs.finalize_and_mmap(false)) return 1;
-            std::vector<carina::ContigOut> ctgs(3);
+            std::vector<carina::v10::ContigRecord> ctgs(3);
             ctgs[0].seq = draft; ctgs[0].is_circular = false;
             ctgs[1].seq = h2; ctgs[1].is_circular = false;
             ctgs[2].seq = h3; ctgs[2].is_circular = false;
@@ -957,7 +1034,7 @@ int main(int argc, char** argv) {
             // 12 own h1 reads spanning [mid - 1500, mid + 3000) with stale bc=1, bq=255
             for (int i = 0; i < 12; ++i) add(h1.substr(mid - 1500, 4500), 1u, 255u);
             if (!rs.finalize_and_mmap(false)) return 1;
-            std::vector<carina::ContigOut> ctgs(2);
+            std::vector<carina::v10::ContigRecord> ctgs(2);
             ctgs[0].seq = draft; ctgs[0].is_circular = false;
             ctgs[1].seq = h2; ctgs[1].is_circular = false;
             settle(ctgs, rs, 1, 0.002);
@@ -997,7 +1074,7 @@ int main(int argc, char** argv) {
             // 20 h2 reads spanning ins10 (left ~30 misses) + right SNP (31 misses): 61 > 55 -> rejected.
             for (int i = 0; i < 20; ++i) add(h2.substr(mid - 2000, 4500), 1u, 128u);
             if (!rs.finalize_and_mmap(false)) return 1;
-            std::vector<carina::ContigOut> ctgs(2);
+            std::vector<carina::v10::ContigRecord> ctgs(2);
             ctgs[0].seq = draft; ctgs[0].is_circular = false;
             ctgs[1].seq = h2; ctgs[1].is_circular = false;
             settle(ctgs, rs, 1, 0.002);
@@ -1042,7 +1119,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 20; ++i) add(h2.substr(mid - 3000, 5000), 1u, 255u);
         for (int i = 0; i < 6; ++i) add(h3.substr(mid - 2000, 4000), 1u, 200u); // bq=200 < 240
         if (!rs.finalize_and_mmap(false)) return 1;
-        std::vector<carina::ContigOut> ctgs(3);
+        std::vector<carina::v10::ContigRecord> ctgs(3);
         ctgs[0].seq = draft; ctgs[0].is_circular = false;
         ctgs[1].seq = h2; ctgs[1].is_circular = false;
         ctgs[2].seq = h3; ctgs[2].is_circular = false;
@@ -1084,7 +1161,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 4; ++i) add(h_near.substr(mid - 2000, 4000), 1u, 255u);
         for (int i = 0; i < 12; ++i) add(h1.substr(mid - 2500, 5000), 1u, 255u); // stale bc=1
         if (!rs.finalize_and_mmap(false)) return 1;
-        std::vector<carina::ContigOut> ctgs(4);
+        std::vector<carina::v10::ContigRecord> ctgs(4);
         ctgs[0].seq = draft; ctgs[0].is_circular = false;
         ctgs[1].seq = h_near; ctgs[1].is_circular = false;
         ctgs[2].seq = h_far; ctgs[2].is_circular = false;
@@ -1094,8 +1171,8 @@ int main(int argc, char** argv) {
         std::cout << "[poa_alt_rej_compact_sort_min] " << (ok_compact ? "PASS" : "FAIL") << "\n";
     }
 
-    // All-N null & N-run splitting in stream_load_packed_reads: zero fabricated poly-A,
-    // all-N yields 0 packed segments, and splitting before canonicalization is exact RC-invariant.
+    // What the loader keeps: nothing of reads without a known base; of the others every stretch between unknown bases, the long ones
+    // apart from the short ones, the same whichever strand a file has.
     bool ok_nsplit = true;
     {
         const std::string p_alln = tdir + "/all_n_1k.fq";
@@ -1104,33 +1181,44 @@ int main(int argc, char** argv) {
             const std::string ns(10000, 'N'), qs(10000, 'I');
             for (int i = 0; i < 1000; ++i) fo << "@n" << i << "\n" << ns << "\n+\n" << qs << "\n";
         }
-        carina_ext::PackedReadStore sn; carina::RegimeMixture mn;
-        const bool ok_l = carina_ext::stream_load_packed_reads({p_alln}, tdir + "/alln.2bit", sn, mn, 2);
-        const bool ok_an = (ok_l && sn.empty());
+        auto load = [&](const std::string& path, const std::string& name, carina_ext::PackedReadStore& longer, carina_ext::PackedReadStore& shorter) {
+            const std::string dir = tdir + "/" + name;
+            std::filesystem::create_directories(dir);
+            return carina_ext::load_reads({path}, dir, longer, shorter, 2);
+        };
+        carina_ext::PackedReadStore sn, sn_short;
+        const bool ok_l = load(p_alln, "alln", sn, sn_short);
+        const bool ok_an = (ok_l && sn.empty() && sn_short.empty());
         std::cout << "[all_n_null_store] ok=" << ok_l << " size=" << sn.size() << " -> " << (ok_an ? "PASS" : "FAIL") << "\n";
         ok_nsplit &= ok_an;
 
-        // Read with 2 long segments separated by 500 Ns + a short 200-bp island (< 605 bp dropped)
+        // A long stretch, 500 unknown bases, a short one, 60 unknown bases, and one in which 20 in a row and single ones are not known: these do not split it
         const std::string seg1 = rand_hpfree(1200, 9101);
         const std::string seg_short = rand_hpfree(200, 9102);
-        const std::string seg2 = rand_hpfree(1500, 9103);
-        const std::string r_fwd = seg1 + std::string(500, 'N') + seg_short + std::string(20, 'n') + seg2;
+        const std::string seg2 = rand_hpfree(1500, 9103), seg3 = rand_hpfree(400, 9104);
+        const std::string whole = seg2 + std::string(20, 'n') + seg3.substr(0, 300) + "N" + seg3.substr(301);
+        const std::string r_fwd = seg1 + std::string(500, 'N') + seg_short + std::string(60, 'n') + whole;
         const std::string r_rc = carina::revcomp_keep_n(r_fwd);
         const std::string pf = tdir + "/nr_f.fq", pr = tdir + "/nr_r.fq";
         { std::ofstream fo(pf); fo << "@f\n" << r_fwd << "\n+\n" << std::string(r_fwd.size(), '?') << "\n"; }
-        { std::ofstream fo(pr); fo << "@r\n" << r_rc << "\n+\n" << std::string(r_rc.size(), '+') << "\n"; }
-        carina_ext::PackedReadStore sf, sr; carina::RegimeMixture mf, mr;
-        bool ok_nr = carina_ext::stream_load_packed_reads({pf}, tdir + "/nrf.2bit", sf, mf, 2) &&
-                     carina_ext::stream_load_packed_reads({pr}, tdir + "/nrr.2bit", sr, mr, 2) &&
-                     sf.size() == 2 && sr.size() == 2 &&
-                     mf.M == 1 && mr.M == 1 &&
-                     sf.meta[0].mean_q == 0.0f && sr.meta[0].mean_q == 0.0f;
+        { std::ofstream fo(pr); fo << "@r\n" << r_rc << "\n+\n" << std::string(r_rc.size(), '?') << "\n"; }
+        carina_ext::PackedReadStore sf, sr, sf_short, sr_short;
+        bool ok_nr = load(pf, "nrf", sf, sf_short) && load(pr, "nrr", sr, sr_short) &&
+                     sf.size() == 2 && sr.size() == 2 && sf_short.size() == 1 && sr_short.size() == 1;
+        if (ok_nr) {
+            std::string a, b;
+            sf_short.decode_seq(0, a); sr_short.decode_seq(0, b);
+            ok_nr &= a == b && (a == seg_short || carina::revcomp(a) == seg_short);
+        }
         if (ok_nr) {
             std::string a0, a1, b0, b1;
             sf.decode_seq(0, a0); sf.decode_seq(1, a1);
             sr.decode_seq(0, b0); sr.decode_seq(1, b1);
             ok_nr &= (a0 == b0 && a1 == b1);
-            ok_nr &= (a0.find("AAAAA") == std::string::npos && a1.find("AAAAA") == std::string::npos);
+            const std::string& joined = a0.size() > a1.size() ? a0 : a1;
+            const std::string& alone = a0.size() > a1.size() ? a1 : a0;
+            ok_nr &= alone == std::min(seg1, carina::revcomp(seg1)) && joined.size() == whole.size();
+            for (const std::string& part : {seg2, seg3.substr(0, 300), seg3.substr(301)}) ok_nr &= joined.find(part) != std::string::npos || joined.find(carina::revcomp(part)) != std::string::npos;
         }
         std::cout << "[read_with_n_run] size=" << sf.size() << "/" << sr.size() << " -> " << (ok_nr ? "PASS" : "FAIL") << "\n";
         ok_nsplit &= ok_nr;
@@ -1307,7 +1395,7 @@ int main(int argc, char** argv) {
             for (int i = 0; i < 4; ++i) add(sB, false);
             for (int i = 0; i < 4; ++i) add(sB, true);
             if (!rs.finalize_and_mmap(false)) return "ERR2";
-            std::vector<carina::ContigOut> ctgs(1);
+            std::vector<carina::v10::ContigRecord> ctgs(1);
             ctgs[0].seq = draft; ctgs[0].is_circular = false;
             settle(ctgs, rs, 1, 0.002);
             return carina::canonicalize_contig(ctgs[0].seq, false);
@@ -1342,7 +1430,7 @@ int main(int argc, char** argv) {
             }
             for (const auto& it : items) add(it.seq, it.pneg, it.is_b ? 2000ULL : 1000ULL);
             if (!rs.finalize_and_mmap(false)) return "ERR2";
-            std::vector<carina::ContigOut> ctgs(1);
+            std::vector<carina::v10::ContigRecord> ctgs(1);
             ctgs[0].seq = draft; ctgs[0].is_circular = false;
             settle(ctgs, rs, 1, 0.002);
             return carina::canonicalize_contig(ctgs[0].seq, false);
@@ -1458,8 +1546,8 @@ int main(int argc, char** argv) {
             if (!write_yak(p1, k, pre, cbits, b1) || !write_yak(p2, k, pre, cbits, b2)) return false;
             carina_ext::TrioYakFilter f1, f4;
             if (!f1.load_trio_yaks(p1, p2, 1) || !f4.load_trio_yaks(p1, p2, 4)) return false;
-            const bool eq14 = (f1.n_hap1_kmers == f4.n_hap1_kmers && f1.n_hap2_kmers == f4.n_hap2_kmers && f1.fbuckets == f4.fbuckets);
-            const bool eqref = (f4.n_hap1_kmers == ref_n1 && f4.n_hap2_kmers == ref_n2 && f4.fbuckets == ref_fb);
+            const bool eq14 = (f1.n_hap1_kmers == f4.n_hap1_kmers && f1.n_hap2_kmers == f4.n_hap2_kmers && parent_rows::unpack(f1) == parent_rows::unpack(f4));
+            const bool eqref = (f4.n_hap1_kmers == ref_n1 && f4.n_hap2_kmers == ref_n2 && parent_rows::unpack(f4) == ref_fb);
             return eq14 && eqref;
         };
         const bool p0 = check_pre(0), p10 = check_pre(10), p12 = check_pre(12);
@@ -1586,7 +1674,7 @@ int main(int argc, char** argv) {
         carina_ext::TrioYakFilter tf;
         tf.k = 15;
         tf.k_mask = (1ULL << (2 * tf.k)) - 1ULL;
-        tf.fbuckets.assign(carina_ext::TrioYakFilter::FAST_BKTS, {});
+        parent_rows::Rows parent_data(carina_ext::TrioYakFilter::FAST_BKTS);
         tf.active = true;
         auto add_kmer = [&](const std::string& km, uint64_t hap_bit) {
             uint64_t xf = 0, xr = 0;
@@ -1598,7 +1686,7 @@ int main(int argc, char** argv) {
             }
             uint64_t y = (xf < xr) ? xf : xr;
             uint64_t x = carina_ext::TrioYakFilter::yak_hash64(y, tf.k_mask);
-            tf.fbuckets[(size_t)(x & carina_ext::TrioYakFilter::FAST_MASK)].push_back(((x >> carina_ext::TrioYakFilter::FAST_BITS) << 1) | hap_bit);
+            parent_data[(size_t)(x & carina_ext::TrioYakFilter::FAST_MASK)].push_back(((x >> carina_ext::TrioYakFilter::FAST_BITS) << 1) | hap_bit);
         };
         std::mt19937_64 rng(55123ULL);
         const char* bases = "ACGT";
@@ -1627,10 +1715,7 @@ int main(int argc, char** argv) {
         std::string pal = half + rc_dna(half);
         add_kmer(pal.substr(20, 15), 0ULL);
         add_kmer(pal.substr(165, 15), 0ULL);
-        for (auto& bv : tf.fbuckets) {
-            std::sort(bv.begin(), bv.end());
-            bv.erase(std::unique(bv.begin(), bv.end()), bv.end());
-        }
+        parent_rows::freeze(parent_data, tf);
         auto d1 = tf.count_seq_dual(seq, 11, 1);
         auto d2 = tf.count_seq_dual(rc_dna(seq), 11, 1);
         auto ds4 = tf.count_seq_dual(s1, 11, 4);
@@ -1672,7 +1757,7 @@ int main(int argc, char** argv) {
                 st.append_seq(rs, 30.0f, 0u, false, h, 0u);
             }
             if (!st.finalize_and_mmap(false)) return {UINT64_MAX, ""};
-            std::vector<carina::ContigOut> ct(1);
+            std::vector<carina::v10::ContigRecord> ct(1);
             ct[0].seq = do_rc ? carina::revcomp_keep_n(draft_in) : draft_in;
             ct[0].is_circular = false;
             std::vector<uint32_t> bc(reads.size(), 0u);
@@ -1765,15 +1850,15 @@ int main(int argc, char** argv) {
             Run r{(uint8_t)(hrng() & 3u), 1, {}, 0};
             while (hrng() & 1u) ++r.len;
             if (i % 10 == 0) for (r.len = 8; uni(hrng) < 0.85; ) ++r.len; // and long ones are common enough to be learned
-            std::map<int, std::array<uint32_t, 2>> n;
+            std::map<int, uint32_t> n;
             const double loss = std::min(0.4, 0.0002 * std::pow((double)r.len, 2.4)), gain = 0.35 * loss;
             for (int k = 0; k < 14; ++k) {
                 int l = r.len;
                 while (l > 1 && uni(hrng) < loss) --l;
                 if (l == r.len) while (uni(hrng) < gain) ++l;
-                n[l][hrng() & 1u] += 16u;
+                n[l] += 16u;
             }
-            for (const auto& [l, w] : n) r.seen.push_back({l, {w[0], w[1]}});
+            for (const auto& [l, w] : n) r.seen.push_back({l, w});
             r.now = r.len - (int)(r.len > 1 && uni(hrng) < 0.3 * loss); // corrected with the help of other reads
             runs.push_back(std::move(r));
         }
@@ -1795,20 +1880,20 @@ int main(int argc, char** argv) {
         for (const auto& r : runs) {
             uint32_t all = 0, acc = 0;
             int med = 0;
-            for (const auto& o : r.seen) all += o.w[0] + o.w[1];
-            for (const auto& o : r.seen) if ((acc += o.w[0] + o.w[1]) * 2u >= all) { med = o.len; break; }
+            for (const auto& o : r.seen) all += o.weight;
+            for (const auto& o : r.seen) if ((acc += o.weight) * 2u >= all) { med = o.len; break; }
             wrong_median += med != r.len;
         }
         const bool ok_better = wrong * 2 < wrong_median && wrong_with * 4 < wrong * 3;
         const bool ok_coin = wrong_coin * 20 < wrong * 21;
 
         auto other_strand = runs;
-        for (auto& r : other_strand) { r.base = (uint8_t)(3u - r.base); for (auto& o : r.seen) std::swap(o.w[0], o.w[1]); }
+        for (auto& r : other_strand) r.base = (uint8_t)(3u - r.base);
         std::reverse(other_strand.begin(), other_strand.end());
         const RunLengthModel mirrored = learn(other_strand, 1);
         bool ok_same = true;
         for (size_t i = 0; i < runs.size(); ++i) ok_same = ok_same && model.call(runs[i].base, runs[i].seen, runs[i].now) == mirrored.call(other_strand[runs.size() - 1 - i].base, other_strand[runs.size() - 1 - i].seen, runs[i].now);
-        const bool ok_stray = model.call(0u, {{3, {80u, 80u}}, {40, {16u, 0u}}}, 0) == 3;
+        const bool ok_stray = model.call(0u, {{3, 160u}, {40, 16u}}, 0) == 3;
 
         // (d) End-to-end 6D_nolay test: two equal-sequence diploid contigs h1 == h2 carrying C*5,
         //     where 2 erroneous C*4 reads are in h1's layout and 9 true C*5 reads are in h2's layout.
@@ -1835,7 +1920,7 @@ int main(int argc, char** argv) {
                 lays[(size_t)rlist[i].second].reads.push_back(LayoutRead{(uint32_t)i, 0, (int)rs.size(), 0u, 0u, {0, 0}});
             }
             if (!st.finalize_and_mmap(false)) return "";
-            std::vector<carina::ContigOut> ct(2);
+            std::vector<carina::v10::ContigRecord> ct(2);
             ct[0].seq = do_rc ? carina::revcomp_keep_n(err_c4) : err_c4; // start h1 at C*4 so it MUST repair to C*5!
             ct[1].seq = do_rc ? carina::revcomp_keep_n(err_c4) : err_c4; // equal-sequence homologs h1 == h2!
             ct[0].is_circular = false; ct[1].is_circular = false;
@@ -1901,7 +1986,7 @@ int main(int argc, char** argv) {
                             for (int k = 0; k < 40; ++k) { add(bg, 100 + (uint64_t)k, (k & 1) != 0); bc.push_back(1u); br.push_back(255u); }
                         }
                         if (!st.finalize_and_mmap(false)) { n_inj = 999; break; }
-                        std::vector<carina::ContigOut> ct(2);
+                        std::vector<carina::v10::ContigRecord> ct(2);
                         ct[0].seq = do_rc ? carina::revcomp_keep_n(dseq) : dseq; ct[0].is_circular = false;
                         ct[1].seq = do_rc ? carina::revcomp_keep_n(bg) : bg; ct[1].is_circular = false;
                         settle(ct, st, 2, 0.002);
@@ -1954,7 +2039,7 @@ int main(int argc, char** argv) {
             for (int k = 0; k < 10; ++k) add(h1_true, 10 + (uint64_t)k, 0u, 186u, (k & 1) != 0);
             for (int k = 0; k < 14; ++k) add(h2_true, 50 + (uint64_t)k, 1u, 186u, (k & 1) != 0);
             if (!st.finalize_and_mmap(false)) { all_ok = false; break; }
-            std::vector<carina::ContigOut> ct(2);
+            std::vector<carina::v10::ContigRecord> ct(2);
             ct[0].seq = do_rc ? carina::revcomp_keep_n(h1_draft) : h1_draft; ct[0].is_circular = false;
             ct[1].seq = do_rc ? carina::revcomp_keep_n(h2_true)  : h2_true;  ct[1].is_circular = false;
             settle(ct, st, 2, 0.002);
@@ -1968,10 +2053,8 @@ int main(int argc, char** argv) {
     }
 
 
-    // Permanent test: zero-eviction additive long-overlap full_col dovetail extension in discover_overlaps().
-    // A 12 kb focal read shares a 4.5 kb internal repeat with 40 partial-clip paralogs (higher anchor weight
-    // than a 4.5 kb true suffix dovetail, overflowing cap_b[1]=32). Verifies the >=1/4-length full_col dovetail
-    // is discovered without losing high-weight neighbors and preserves revcomp invariance.
+    // Of a read that shares an internal repeat with more others than can be compared with it (72 with 8 kb of 12) the overlaps
+    // with those reads are found that stay in the graph as it does, however short, from either strand.
     bool ok_ovl_evict = false;
     {
         std::mt19937_64 rng(99127ULL);
@@ -1986,8 +2069,8 @@ int main(int argc, char** argv) {
         const std::string uniqR = rand_seq(3500);
         const std::string uniqS = rand_seq(5800);
         const std::string focal     = uniqL + R.substr(0, 11000);          // 12,000 bp (0)
-        const std::string long_dov  = R.substr(7500, 8500) + uniqR;        // 12,000 bp (1): 3.5 kb >= 12k/4
-        const std::string short_dov = R.substr(9800, 6200) + uniqS;        // 12,000 bp (2): 1.2 kb < 12k/4
+        const std::string long_dov  = R.substr(7500, 8500) + uniqR;        // 12,000 bp (1): 3.5 kb
+        const std::string short_dov = R.substr(9800, 6200) + uniqS;        // 12,000 bp (2): 1.2 kb
         // Top-score_w high-overlap dovetail (shares 9.0 kb of R[2k..11k] + 3 kb flank): sits inside [0, cap_b)
         const std::string top_dov   = R.substr(2000, 9000) + rand_seq(3000); // 12,000 bp (3)
 
@@ -2045,9 +2128,9 @@ int main(int argc, char** argv) {
         rc_seqs.reserve(seqs.size());
         for (const auto& s : seqs) rc_seqs.push_back(carina::revcomp_keep_n(s));
         auto [hl_r, hs_r, kt_r] = check_edges(rc_seqs, "ovl_rc");
-        ok_ovl_evict = hl_f && !hs_f && kt_f && hl_r && !hs_r && kt_r;
+        ok_ovl_evict = hl_f && hs_f && kt_f && hl_r && hs_r && kt_r;
         std::cout << "[test_ovl_zero_eviction] long=" << (hl_f && hl_r)
-                  << " short_rej=" << (!hs_f && !hs_r)
+                  << " short=" << (hs_f && hs_r)
                   << " keeps_top=" << (kt_f && kt_r)
                   << " rc=" << (hl_f == hl_r && hs_f == hs_r && kt_f == kt_r)
                   << (ok_ovl_evict ? " -> PASS" : " -> FAIL") << "\n";
@@ -2127,7 +2210,7 @@ int main(int argc, char** argv) {
                           (sg2.all_contigs[0].seq == sg1.all_contigs[0].seq) &&
                           (sg2.all_contigs[1].seq == sg1.all_contigs[1].seq);
 
-        // (B) Distinct PSV paralog protection (n_diff == 0 guard): 240x copy1 + 20x copy2 (1.5% PSVs) -> BOTH preserved!
+        // (B) Distinct PSV paralog protection (guard: no differences): 240x copy1 + 20x copy2 (1.5% PSVs) -> BOTH preserved!
         const std::string g_pls2 = mut_dna(g_pls, 0.015, 11309);
         const std::string gp2_2 = g_pls2 + g_pls2;
         std::vector<std::string> reads_psv;

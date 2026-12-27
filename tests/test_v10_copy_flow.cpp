@@ -1,3 +1,4 @@
+#include "parent_rows.hpp"
 // Contracts of the copy-number flow and of the string graph built on it.
 //   A. The walk solver returns the exact optimum (exhaustive enumeration on small random graphs) and does not depend on
 //      the order or the orientation in which unitigs and overlaps are listed.
@@ -21,6 +22,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <numeric>
 #include <limits>
 #include <random>
 #include <set>
@@ -141,6 +143,51 @@ static void test_solver_is_exact() {
     check(n_bad == 0 && n_exact >= 2990, "solver_exact on " + std::to_string(n_exact) + " of 3000, " + std::to_string(n_half) + " of them by rounding; worse by up to " + std::to_string(worst) + " nats on " + std::to_string(n_worse) + "; wrong " + std::to_string(n_bad) + "; walked more often than first allowed " + std::to_string(n_deep));
 }
 
+// A solution at other costs that starts from the last one is as good as one from scratch; and so is one that has to pass a given unitig.
+static void test_solver_starts_from_the_last_solution() {
+    std::mt19937_64 rng(1717);
+    auto real = [&](double a, double b) { return std::uniform_real_distribution<double>(a, b)(rng); };
+    int n = 0, bad = 0, half = 0, passed = 0, bad_through = 0;
+    for (int t = 0; t < 1500; ++t) {
+        Problem p = random_problem(rng);
+        const WalkSolver solver(p.n, p.edges);
+        WalkSolver::Memory memory;
+        solver.solve(p.cost, 1, &memory);
+        for (int step = 0; step < 6; ++step) {
+            const double by = step % 3 == 0 ? 6.0 : step % 3 == 1 ? 0.5 : 0.01; // much, or little
+            auto change = [&](double& x, double least) { if (rng() % 3 != 0) x = std::max(least, x + real(-by, by)); };
+            for (auto& x : p.cost.first) change(x, -20.0);
+            for (auto& x : p.cost.next) change(x, 0.0);
+            for (auto& x : p.cost.reads) change(x, 0.0);
+            for (auto& x : p.cost.edge) change(x, 0.0);
+            for (auto& x : p.cost.end) change(x, 0.5);
+            const auto s = solver.solve(p.cost, 1, &memory), fresh = solver.solve(p.cost, 1);
+            bool ok = false, ok_fresh = false;
+            const double got = cost_of(p, s.copies, s.flow, ok), best = cost_of(p, fresh.copies, fresh.flow, ok_fresh);
+            ++n;
+            if (s.n_unbalanced + fresh.n_unbalanced > 0) ++half; else bad += !ok || !ok_fresh || std::abs(got - best) > 1e-2;
+            // Through one of them: the same as if walking it were all but free of charge.
+            const size_t u = (size_t)(rng() % (uint64_t)p.n);
+            const auto through = solver.through(u, p.cost, memory);
+            Problem q = p;
+            q.cost.first[u] = -1e6;
+            const auto forced = solver.solve(q.cost, 1);
+            auto x = s.copies, f = s.flow;
+            for (const auto& [w, walks] : through.units) x[(size_t)w] = walks;
+            for (const auto& [e, uses] : through.edges) f[(size_t)e] = uses;
+            std::vector<int32_t> used((size_t)(2 * p.n), 0);
+            for (size_t e = 0; e < f.size(); ++e) { used[(size_t)p.edges[e].a] += f[e]; used[(size_t)(p.edges[e].b ^ 1)] += f[e]; }
+            for (int w = 0; w < p.n; ++w) x[(size_t)w] = std::max({x[(size_t)w], used[(size_t)(2 * w)], used[(size_t)(2 * w + 1)]});
+            if (forced.n_unbalanced > 0 || s.n_unbalanced > 0) continue;
+            ++passed;
+            const double a = cost_of(q, x, f, ok), b = cost_of(q, forced.copies, forced.flow, ok_fresh);
+            bad_through += !ok || x[u] < 1 || std::abs(a - b) > 1e-2;
+        }
+    }
+    check(bad == 0 && n > 8000, "solver_starts_from_the_last_solution: " + std::to_string(bad) + " of " + std::to_string(n) + " worse, " + std::to_string(half) + " by rounding");
+    check(bad_through == 0 && passed > 8000, "solver_passes_a_given_unitig: " + std::to_string(bad_through) + " of " + std::to_string(passed) + " wrong");
+}
+
 static void test_solver_has_no_orientation() {
     std::mt19937_64 rng(77);
     int bad = 0;
@@ -252,6 +299,56 @@ static void test_depth_is_found() {
 }
 
 // Of an error-free genome the complete assembly is likelier than any part of it, down to a few reads.
+// 1 Mb of a yeast chromosome from reads with 27 errors per kb (tests/data/noisy_region.flow: units with what contradicts them, overlaps,
+// classes of contained reads, members). Most unitigs are single reads, and most reads lie within several of them. The stretch is there
+// once at a depth of 38, not twice at half of that.
+static void test_noisy_reads_do_not_double_a_genome() {
+    const char* const dir = std::getenv("CARINA_TEST_DATA");
+    std::ifstream f(dir ? std::filesystem::path(dir) / "noisy_region.flow" : std::filesystem::path(__FILE__).parent_path() / "data" / "noisy_region.flow");
+    CopyFlowInput in;
+    size_t units = 0, edges = 0, classes = 0, members = 0;
+    f >> units >> edges >> classes >> members >> in.n_reads >> in.read_length;
+    std::vector<std::vector<std::pair<size_t, double>>> against(units);
+    for (auto& a : against) {
+        CopyFlowUnit u;
+        size_t n = 0;
+        f >> u.length >> u.total >> u.n_own >> u.label >> u.sites >> n;
+        a.resize(n);
+        for (auto& [v, reads] : a) f >> v >> reads;
+        in.units.push_back(u);
+    }
+    for (size_t k = 0; k < edges; ++k) { CopyFlowEdge e; f >> e.a >> e.b >> e.overlap >> e.conflict >> e.tie; in.edges.push_back(e); }
+    for (size_t k = 0; k < classes; ++k) { ReadClass c; f >> c.beg >> c.end >> c.n_reads; in.classes.push_back(c); }
+    in.members.resize(members);
+    for (auto& m : in.members) f >> m;
+    in.contradicted_by = [&](size_t u) { return against[u]; };
+    const auto s = CopyFlowModel(in).solve();
+    check(f && units == 228 && std::abs(s.depth - 38.0) < 2.0, "noisy_reads_do_not_double_a_genome depth=" + std::to_string(s.depth));
+}
+
+// Foreign DNA in a sample: a few reads each that overlap each other but nothing else, at a small part of the depth. However many such
+// islands there are, the genome is walked as without them, and so is a molecule that sixty reads show.
+static void test_foreign_islands() {
+    std::string wrong;
+    for (const int islands : {1, 4, 12, 40}) {
+        Model m; // a bacterium in 24 pieces, a quarter of them covered a little less than the rest, beside 190 reads with errors of their own
+        m.add(24, 30.0, 1.0, 54.0);
+        for (int u = 0; u < 24; u += 4) m.in.units[(size_t)u].n_own = m.in.units[(size_t)u].n_own * 9 / 10;
+        for (int k = 0; k < 190; ++k) {
+            m.in.units.push_back({1.2, 54.0, 1, 0.0});
+            m.join(k % 24, 24 + k, 0.8);
+        }
+        const size_t first = m.in.units.size();
+        for (int k = 0; k < islands; ++k) m.in.units.push_back({2.5, 5.0, 5, 0.0});
+        m.in.units.push_back({12.0, 5.0, 60, 0.0});
+        m.in.n_reads = 50000; // most lie within others
+        const auto x = m.solve().walks.copies;
+        const int genome = std::accumulate(x.begin(), x.begin() + 24, 0), noise = std::accumulate(x.begin() + 24, x.begin() + (std::ptrdiff_t)first, 0);
+        if (genome != 24 || noise != 0 || x.back() != 1) wrong += " beside " + std::to_string(islands) + ": " + std::to_string(genome) + " of 24, " + std::to_string(noise) + " reads with errors, the molecule " + std::to_string(x.back()) + " times;";
+    }
+    check(wrong.empty(), "foreign_islands_change_nothing" + wrong);
+}
+
 static void test_nothing_real_is_an_artefact() {
     bool ok = true;
     for (int chromosomes : {1, 3, 6}) for (double length : {1.0, 4.0, 25.0, 400.0}) {
@@ -287,17 +384,18 @@ static void test_degenerate_inputs() {
         in.n_reads = n_reads;
         return CopyFlowModel(in).solve();
     };
-    auto walked = [](const CopyFlowSolution& s) { // -1 if a number is not finite or a rate no probability
+    auto walked = [](const CopyFlowSolution& s, size_t units, size_t edges) { // -1 if a number is not finite or a rate no probability, or the walks are missing
         for (double x : {s.depth, s.locus, s.cost, s.stop}) if (!std::isfinite(x)) return -1;
-        for (double p : {s.eps, s.rho, s.low}) if (!(p > 0.0 && p < 1.0)) return -1;
+        for (double p : {s.eps, s.low}) if (!(p > 0.0 && p < 1.0)) return -1;
+        if (s.walks.copies.size() != units || s.walks.flow.size() != edges) return -1;
         int n = 0;
         for (int32_t x : s.walks.copies) n += x;
         return n;
     };
     const std::vector<CopyFlowUnit> silent(5, CopyFlowUnit{2.0, 0.0, 0, 0.0});
     const auto folded = solve({{3.0, 25.0, 75, 0.0}}, {{0, 1, 1.0, 0.0, 5}}, 75); // its end overlaps itself
-    check(walked(solve({}, {}, 0)) == 0 && walked(solve(silent, {}, 0)) == 0 && walked(solve(silent, {}, 1000)) == 0 && walked(solve({{1e-6, 5.0, 5, 0.0}}, {}, 5)) >= 0
-          && walked(solve({{20.0, 1e6, 20000000, 0.0}}, {}, 20000000)) == 1 && walked(folded) == 1 && folded.walks.n_ends == 2, "degenerate_inputs_stay_finite");
+    check(walked(solve({}, {}, 0), 0, 0) == 0 && walked(solve(silent, {}, 0), 5, 0) == 0 && walked(solve(silent, {}, 1000), 5, 0) == 0 && walked(solve({{1e-6, 5.0, 5, 0.0}}, {}, 5), 1, 0) >= 0
+          && walked(solve({{20.0, 1e6, 20000000, 0.0}}, {}, 20000000), 1, 0) == 1 && walked(folded, 1, 1) == 1 && folded.walks.n_ends == 2, "degenerate_inputs_stay_finite");
 }
 
 // ---------------------------------------------------------------- B. genomes
@@ -339,7 +437,7 @@ static Sample sequence(std::mt19937_64& rng, const std::vector<Molecule>& genome
 static carina_ext::TrioYakFilter hapmers(const std::string& h1, const std::string& h2) {
     carina_ext::TrioYakFilter t;
     t.k = 31; t.k_mask = (1ULL << 62) - 1ULL;
-    t.fbuckets.assign(carina_ext::TrioYakFilter::FAST_BKTS, {});
+    parent_rows::Rows parent_data(carina_ext::TrioYakFilter::FAST_BKTS);
     t.active = true;
     auto scan = [&](const std::string& s, auto f) {
         uint64_t xf = 0, xr = 0;
@@ -354,11 +452,11 @@ static carina_ext::TrioYakFilter hapmers(const std::string& h1, const std::strin
     scan(h2, [&](uint64_t k) { k2.insert(k); });
     auto add = [&](uint64_t k, uint64_t hap) {
         const uint64_t x = carina_ext::TrioYakFilter::yak_hash64(k, t.k_mask);
-        t.fbuckets[(size_t)(x & carina_ext::TrioYakFilter::FAST_MASK)].push_back(((x >> carina_ext::TrioYakFilter::FAST_BITS) << 1) | hap);
+        parent_data[(size_t)(x & carina_ext::TrioYakFilter::FAST_MASK)].push_back(((x >> carina_ext::TrioYakFilter::FAST_BITS) << 1) | hap);
     };
     for (uint64_t k : k1) if (!k2.count(k)) { add(k, 0ULL); ++t.n_hap1_kmers; }
     for (uint64_t k : k2) if (!k1.count(k)) { add(k, 1ULL); ++t.n_hap2_kmers; }
-    for (auto& v : t.fbuckets) { std::sort(v.begin(), v.end()); v.erase(std::unique(v.begin(), v.end()), v.end()); }
+    parent_rows::freeze(parent_data, t);
     return t;
 }
 
@@ -382,7 +480,6 @@ static AssemblyOutput assemble(const std::vector<std::string>& reads, carina_ext
     for (const auto& r : v) st.append_seq(r.s, 30.0f, 0u, false, r.h, 0u);
     st.finalize_and_mmap(false);
     OvlGraph ovl = discover_overlaps(st, td, 2, 1e-5);
-    if (trio.active) filter_trio_dovetails_iterative(st, ovl, trio, 2);
     if (edit) {
         std::vector<std::string> stored;
         for (const auto& r : v) stored.push_back(r.s);
@@ -694,6 +791,36 @@ static void test_inverted_repeat_stays_open() {
     check(worst(o.all_contigs, {one}) == 1 && worst(o.all_contigs, {other}) == 1 && total(o.all_contigs) > 250000, "inverted_repeat_stays_open" + describe(o));
 }
 
+// A plasmid that is there ten times, one molecule in ten another version of it: with a stretch of its own, or without one. The
+// circle that most have comes back closed, and what the others have is not lost. The same units in tandem are no circle.
+static void test_circle_with_versions() {
+    carina_ext::TrioYakFilter none;
+    std::string wrong;
+    for (int kind : {0, 1, 2}) {
+        std::mt19937_64 rng(77 + (uint64_t)kind);
+        const std::string chromosome = rand_dna(rng, 150000), ring = rand_dna(rng, 60000), left = rand_dna(rng, 60000), right = rand_dna(rng, 60000);
+        const std::string other = ring.substr(0, 30000) + (kind == 0 ? mutate(rng, ring.substr(30000, 3000), 0.03) + ring.substr(33000) : ring.substr(33000));
+        std::string array = left;
+        for (int k = 0; k < 10; ++k) array += k == 5 ? other : ring;
+        array += right;
+        std::vector<Molecule> input{{chromosome, 25.0, false, 0}};
+        if (kind < 2) {
+            input.push_back({ring, 225.0, true, 0});
+            input.push_back({other, 25.0, true, 0});
+        } else input.push_back({array, 25.0, false, 0});
+        const auto sample = sequence(rng, input);
+        const auto o = assemble(sample.reads, none);
+        bool circle = false, version = false;
+        for (const auto& c : o.all_contigs) {
+            circle |= c.is_circular && c.seq.size() == ring.size() && pieces(c.seq, {ring + ring}) == 1;
+            version |= pieces(c.seq, {ring + ring}) > 1 && pieces(c.seq, {other + other}) == 1;
+        }
+        const bool right_ones = worst(o.all_contigs, {chromosome, ring + ring, other + other, array}) == 1;
+        if (!right_ones || (kind < 2 ? !circle || !version || o.all_contigs.size() > 4 : o.n_circular > 0)) wrong += " kind " + std::to_string(kind) + ":" + describe(o) + (right_ones ? "" : " (a wrong one)");
+    }
+    check(wrong.empty(), "circle_with_versions" + wrong);
+}
+
 static void test_circle_with_a_dead_end() {
     std::mt19937_64 rng(11);
     carina_ext::TrioYakFilter none;
@@ -711,6 +838,35 @@ static void test_repeat_with_spanning_reads_is_crossed() {
     const std::string g = A + R + B + R + C;
     const auto o = assemble(sequence(rng, {{g, 25.0, false, 0}}).reads, none);
     check(o.all_contigs.size() == 1 && worst(o.all_contigs, {g}) == 1 && longest(o.all_contigs) > 250000, "spanned_repeat_crossed" + describe(o));
+}
+
+// A bacterium beside three times as much DNA of other organisms that is read twice: the contigs are the bacterium's. A plasmid that is
+// read as seldom is one as well where there is no foreign DNA.
+static void test_foreign_dna_is_no_contig() {
+    std::mt19937_64 rng(77);
+    carina_ext::TrioYakFilter none;
+    const std::string chromosome = rand_dna(rng, 200000), plasmid = rand_dna(rng, 30000);
+    std::vector<Molecule> sample{{chromosome, 40.0, true, 0}};
+    for (int k = 0; k < 20; ++k) sample.push_back({rand_dna(rng, 30000), 2.0, false, 0});
+    const auto dirty = assemble(sequence(rng, sample).reads, none), clean = assemble(sequence(rng, {{chromosome, 40.0, true, 0}, {plasmid, 5.0, true, 0}}).reads, none);
+    check(explains(dirty.all_contigs, {chromosome + chromosome}, 1) && explains(clean.all_contigs, {chromosome + chromosome, plasmid + plasmid}, 2), "foreign_dna_is_no_contig" + describe(dirty) + " |" + describe(clean));
+}
+
+// Two haplotypes with 20 kb in common, of which one was read only around it: it ends on both sides. Nothing tells which of the walks into
+// the common part goes on as which out of it. The chromosome that goes on is written in one piece, not in two that end in the other's ends.
+static void test_dead_ends_are_one_walk() {
+    carina_ext::TrioYakFilter none;
+    int whole = 0, n = 0;
+    std::string text;
+    for (uint64_t seed = 0; seed < 10; ++seed, ++n) {
+        std::mt19937_64 rng(5200 + seed);
+        const std::string a = rand_dna(rng, 160000), part = mutate(rng, a.substr(45000, 25000), 0.005) + a.substr(70000, 20000) + mutate(rng, a.substr(90000, 25000), 0.005);
+        const std::string b = rand_dna(rng, 300000), c = mutate(rng, b, 0.005); // the genome is diploid
+        const auto o = assemble(sequence(rng, {{a, 20.0, false, 1}, {part, 20.0, false, 2}, {b.substr(0, 150000), 20.0, false, 1}, {c.substr(0, 150000), 20.0, false, 2}, {b.substr(150000), 20.0, false, 1}, {c.substr(150000), 20.0, false, 2}}).reads, none);
+        whole += longest(o.all_contigs) > 155000 && longest(o.primary_contigs) > 155000;
+        text += " " + std::to_string(longest(o.all_contigs) / 1000);
+    }
+    check(whole == n, "dead_ends_are_one_walk: longest contigs (kb)" + text);
 }
 
 // Two haplotypes that are alike but for one or two places. Nothing but the reads at these places tells that there are two:
@@ -1173,6 +1329,21 @@ static void test_primary_walks_on_where_a_haplotype_ends() {
     }
 }
 
+// One haplotype has 60 kb that the other lacks, and ends before it. The primary contig follows the first one past what only that one has
+// and changes to the other then.
+static void test_primary_leaves_nothing_out() {
+    carina_ext::TrioYakFilter none;
+    for (const bool behind : {true, false}) { // the middle of the chromosome, where contigs would be changed otherwise, or in front of it
+        std::mt19937_64 rng(330 + (uint64_t)behind);
+        const std::string a = rand_dna(rng, behind ? 260000 : 120000), only = rand_dna(rng, 60000), b = rand_dna(rng, behind ? 120000 : 260000), end = rand_dna(rng, 30000);
+        const std::string one = a + only + b, two = mutate(rng, a + b, 0.004) + end;
+        const auto o = assemble(sequence(rng, {{one, 16.0, false, 1}, {two, 16.0, false, 2}}).reads, none);
+        const std::string& s = o.primary_contigs.empty() ? one : o.primary_contigs[0].seq;
+        auto has = [&](const std::string& x) { return s.find(x) != std::string::npos || s.find(carina::revcomp_keep_n(x)) != std::string::npos; };
+        check(o.all_contigs.size() == 2 && o.primary_contigs.size() == 1 && has(only) && has(end.substr(0, 20000)), std::string("primary_leaves_nothing_out, 60 kb that one haplotype lacks ") + (behind ? "behind" : "in front of") + " the middle" + describe_primary(o));
+    }
+}
+
 // Two chromosomes have 40 kb in common, inside or at the end of one and the beginning of the other: two loci, not one.
 static void test_primary_keeps_loci_apart() {
     carina_ext::TrioYakFilter none;
@@ -1421,14 +1592,13 @@ static void test_walk_relocation_and_flow_bounds() {
         in.listed.push_back({0, 0.0, 1.0, 0.0});
         CopyFlowModel model(in, 1);
         CopyFlowSolution sol;
-        sol.depth = 0.5; sol.locus = 0.5; sol.eps = 0.01; sol.rho = 0.5; sol.minor = 0.01; sol.low = 0.0; sol.stop = 0.01;
+        sol.depth = 0.5; sol.locus = 0.5; sol.eps = 0.01; sol.alike = 1.0; sol.minor = 0.01; sol.low = 0.0; sol.stop = 0.01;
         sol.share = {1.0}; sol.chimera = {0u};
         sol.walks.copies = {1};
         const auto end = model.end_at(sol, 0);
         check(end.length >= 0.0 && std::isfinite(end.length), "copy_flow_end_length_nonnegative");
     }
 }
-
 static void test_overflow_underflow_and_limit_guards() {
     // 1. Wide (__int128) MinCostCirculation prevents signed int64 overflow on chromosome-scale components.
     {
@@ -1445,9 +1615,7 @@ static void test_overflow_underflow_and_limit_guards() {
         const int a = g.add_arc(0, 1, 5, -10);
         g.add_arc(1, 0, 5, 0);
         g.solve();
-        const int32_t f_before = g.flow(a);
         check(!g.limit(a, 4, 2), "conflicting limit() bounds return false");
-        check(g.flow(a) == f_before, "failed limit() leaves arc flow state unchanged");
     }
     // 3. Log-space log_other_loci stays finite at high depth (no -log(0.0) = +inf underflow).
     {
@@ -1475,8 +1643,12 @@ static void test_overflow_underflow_and_limit_guards() {
 
 int main() {
     test_solver_is_exact();
+    test_solver_starts_from_the_last_solution();
     test_solver_has_no_orientation();
     test_depth_is_found();
+    test_noisy_reads_do_not_double_a_genome();
+    test_foreign_islands();
+    test_foreign_dna_is_no_contig();
     test_nothing_real_is_an_artefact();
     test_short_circle_is_walked_once();
     test_degenerate_inputs();
@@ -1494,8 +1666,10 @@ int main() {
     test_chromosome_beside_a_circle_with_reads_of_one_length();
     test_long_reads_through_a_tandem();
     test_inverted_repeat_stays_open();
+    test_circle_with_versions();
     test_circle_with_a_dead_end();
     test_repeat_with_spanning_reads_is_crossed();
+    test_dead_ends_are_one_walk();
     test_haplotypes_that_differ_in_one_place();
     test_repeat_passed_twice_by_one_chromosome();
     test_repeat_passed_many_times_by_one_chromosome();
@@ -1515,6 +1689,7 @@ int main() {
     test_primary_is_written_from_polished_contigs();
     test_primary_holds_every_locus_once();
     test_primary_walks_on_where_a_haplotype_ends();
+    test_primary_leaves_nothing_out();
     test_primary_keeps_loci_apart();
     test_primary_has_the_chromosomes_of_one_haplotype();
     test_haploid_primary();

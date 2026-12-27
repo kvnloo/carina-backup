@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -53,21 +54,6 @@ static inline std::string revcomp(const std::string& s) {
     return rc;
 }
 
-static inline std::string sanitize_seq(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        switch (c) {
-            case 'A': case 'a': out.push_back('A'); break;
-            case 'C': case 'c': out.push_back('C'); break;
-            case 'G': case 'g': out.push_back('G'); break;
-            case 'T': case 't': out.push_back('T'); break;
-            default: out.push_back('A'); break;
-        }
-    }
-    return out;
-}
-
 static inline std::string normalize_seq_keep_n(const std::string& s) {
     std::string out;
     out.reserve(s.size());
@@ -117,22 +103,72 @@ struct Hash128 {
     }
 };
 
-static inline Hash128 hash_seq128(const std::string& s) {
-    uint64_t h1 = 0x243f6a8885a308d3ULL ^ (uint64_t)s.size();
-    uint64_t h2 = 0x13198a2e03707344ULL ^ ((uint64_t)s.size() * 0x9e3779b97f4a7c15ULL);
-    for (size_t i = 0; i < s.size(); ++i) {
-        uint64_t c = (uint64_t)(unsigned char)s[i];
-        h1 = splitmix64(h1 ^ (c + (i * 0x517cc1b727220a95ULL)));
-        h2 = splitmix64((h2 + (c * 0x94d049bb133111ebULL)) ^ (i << 7));
+// Four run-quality classes fit in one byte. A byte of four best classes is
+// implicit in the sparse form. For each word of presence bits, store its
+// payload offset and the bytes whose bits are set, in order. Rank among
+// earlier bits gives constant-time access on either strand.
+struct RunQuality {
+    const uint8_t* packed = nullptr;
+    uint32_t n = 0;
+    bool rc = false;
+    bool indexed = false;
+
+    static constexpr size_t width = std::numeric_limits<uint64_t>::digits;
+    static constexpr size_t header = sizeof(uint64_t) + sizeof(uint32_t);
+
+    static bool index(const uint8_t* src, size_t bytes, std::vector<uint8_t>& dst) {
+        const size_t start = ((bytes + width - 1) / width) * header;
+        if (start >= bytes) return false;
+        dst.resize(start);
+        for (size_t b = 0; b < bytes; b += width) {
+            uint64_t mask = 0;
+            const auto offset = (uint32_t)dst.size();
+            const size_t end = std::min(b + width, bytes);
+            for (size_t i = b; i < end; ++i) if (src[i] != UINT8_MAX) {
+                if (dst.size() + 1 >= bytes) return false;
+                mask |= uint64_t{1} << (i - b);
+                dst.push_back(src[i]);
+            }
+            auto* p = dst.data() + b / width * header;
+            std::memcpy(p, &mask, sizeof(mask));
+            std::memcpy(p + sizeof(mask), &offset, sizeof(offset));
+        }
+        return true;
     }
-    return {h1, h2};
-}
+
+    uint64_t presence(size_t i) const {
+        uint64_t m;
+        std::memcpy(&m, packed + i / width * header, sizeof(m));
+        return m;
+    }
+    size_t offset(size_t i) const {
+        uint32_t p;
+        std::memcpy(&p, packed + i / width * header + sizeof(uint64_t), sizeof(p));
+        return p;
+    }
+    size_t bytes() const {
+        const size_t len = ((size_t)n + 3) / 4;
+        return indexed ? offset(len - 1) + std::popcount(presence(len - 1)) : len;
+    }
+    uint8_t operator[](size_t t) const {
+        if (t >= n) return 3u;
+        const size_t i = rc ? n - 1u - t : t;
+        size_t at = i >> 2;
+        if (indexed) {
+            const uint64_t m = presence(at), bit = uint64_t{1} << (at % width);
+            if (!(m & bit)) return 3u;
+            at = offset(at) + std::popcount(m & (bit - 1));
+        }
+        return (uint8_t)((packed[at] >> ((i & 3u) << 1)) & 3u);
+    }
+};
 
 // Lossless Run-Length Encoding (RLE) Bijection: S <-> (B, r)
 struct RLESeq {
     std::string bases;
     std::vector<uint16_t> runs;
     int raw_len = 0;
+    RunQuality quality; // set from PackedReadStore::quality
 };
 
 static inline RLESeq rle_encode(const std::string& s) {
@@ -156,28 +192,6 @@ static inline RLESeq rle_encode(const std::string& s) {
     r.bases.push_back(cur);
     r.runs.push_back(cnt);
     return r;
-}
-
-static inline std::string rle_decode(const RLESeq& r) {
-    std::string s;
-    s.reserve(r.raw_len > 0 ? r.raw_len : r.bases.size() * 2);
-    for (size_t i = 0; i < r.bases.size(); ++i) {
-        s.append(r.runs[i], r.bases[i]);
-    }
-    return s;
-}
-
-static inline RLESeq rle_revcomp(const RLESeq& r) {
-    RLESeq out;
-    out.raw_len = r.raw_len;
-    size_t n = r.bases.size();
-    out.bases.resize(n);
-    out.runs.resize(n);
-    for (size_t i = 0; i < n; ++i) {
-        out.bases[i] = comp_base(r.bases[n - 1 - i]);
-        out.runs[i] = r.runs[n - 1 - i];
-    }
-    return out;
 }
 
 // Booth's O(n) lexicographically minimal rotation for bit-exact circular canonicalization
@@ -222,29 +236,6 @@ static inline std::string canonicalize_contig(const std::string& s, bool is_circ
     return rev ? rot2 : rot1;
 }
 
-struct RawRead {
-    std::string seq;
-    std::string qual;
-    double mean_q = 20.0;
-    int regime = 0;
-    int mate_id = -1;       // index into canonical reads vector (-1 if unpaired)
-    bool mate_same_dir = false; // relative orientation of mates after individual canonicalization
-    bool flipped_canon = false; // whether read was reverse-complemented during canonicalization
-    Hash128 h;
-};
-
-static inline double compute_mean_q(const std::string& qual) {
-    if (qual.empty()) return 20.0;
-    double sum = 0.0;
-    for (char c : qual) {
-        int q = (int)(unsigned char)c - 33;
-        if (q < 2) q = 2;
-        if (q > 60) q = 60;
-        sum += q;
-    }
-    return sum / (double)qual.size();
-}
-
 static inline bool gz_readline(gzFile gz, std::string& line, std::vector<char>& buf) {
     line.clear();
     while (true) {
@@ -286,9 +277,10 @@ static inline bool gz_skip_exact(gzFile gz, uint64_t n) {
     return true;
 }
 
-// Native zero-dependency BAM / uBAM reader over BGZF/zlib stream (ignores any alignment fields;
-// skips secondary/supplementary flags 0x900 so every physical read is ingested exactly once!)
-static inline bool read_bam_zlib(const std::string& path, std::vector<std::pair<std::string, std::string>>& out) {
+// Every read of a BAM or uBAM file as it was sequenced: visit(bases, qualities), until that is false. Alignments are ignored, and
+// secondary and supplementary records left out, so that every read is seen once. False if the file is damaged as far as it was read.
+template <class Visit>
+static inline bool visit_bam(const std::string& path, const Visit& visit) {
     gzFile gz = gzopen(path.c_str(), "rb");
     if (!gz) return false;
     gzbuffer(gz, 1 << 20);
@@ -349,60 +341,13 @@ static inline bool read_bam_zlib(const std::string& path, std::vector<std::pair<
             seq = revcomp_keep_n(seq);
             std::reverse(qual.begin(), qual.end());
         }
-        out.emplace_back(normalize_seq_keep_n(seq), std::move(qual));
+        if (!visit(std::move(seq), std::move(qual))) { gzclose(gz); return true; }
     }
     int gz_err = Z_OK;
     gzerror(gz, &gz_err);
     bool eof_ok = (gzeof(gz) != 0) && (gz_err == Z_OK || gz_err == Z_STREAM_END);
     int close_rc = gzclose(gz);
     return eof_ok && close_rc == Z_OK;
-}
-
-
-// Streaming O(1)-RAM BAM peek: scans primary reads until any read >= long_bp or verified EOF,
-// validating BAM record geometry (l_read_name, n_cigar_op, l_seq vs block_size) before trusting l_seq.
-static inline bool peek_bam_zlib(const std::string& path, size_t long_bp, size_t& n_seen, bool& has_long) {
-    n_seen = 0; has_long = false;
-    gzFile gz = gzopen(path.c_str(), "rb");
-    if (!gz) return false;
-    gzbuffer(gz, 1 << 18);
-    char magic[4];
-    if (gzread(gz, magic, 4) != 4 || std::memcmp(magic, "BAM\1", 4) != 0) { gzclose(gz); return false; }
-    uint32_t l_text = 0;
-    if (!gz_read_exact(gz, &l_text, 4)) { gzclose(gz); return false; }
-    if (l_text > 0 && !gz_skip_exact(gz, l_text)) { gzclose(gz); return false; }
-    int32_t n_ref = 0;
-    if (!gz_read_exact(gz, &n_ref, 4) || n_ref < 0) { gzclose(gz); return false; }
-    for (int32_t r = 0; r < n_ref; ++r) {
-        uint32_t l_name = 0;
-        if (!gz_read_exact(gz, &l_name, 4)) { gzclose(gz); return false; }
-        if (!gz_skip_exact(gz, static_cast<uint64_t>(l_name) + 4ULL)) { gzclose(gz); return false; }
-    }
-    std::vector<uint8_t> rec;
-    uint32_t block_size = 0;
-    while (true) {
-        int r = gzread(gz, &block_size, 4);
-        if (r == 0) break;
-        if (r != 4 || block_size < 32 || block_size > (256u << 20)) { gzclose(gz); return false; }
-        rec.resize(block_size);
-        if (!gz_read_exact(gz, rec.data(), block_size)) { gzclose(gz); return false; }
-        uint8_t l_read_name = rec[8];
-        uint16_t n_cigar_op = 0; std::memcpy(&n_cigar_op, rec.data() + 12, 2);
-        uint16_t flag = 0; std::memcpy(&flag, rec.data() + 14, 2);
-        int32_t l_seq = 0; std::memcpy(&l_seq, rec.data() + 16, 4);
-        if (l_seq < 0) { gzclose(gz); return false; }
-        size_t need = 32ULL + (size_t)l_read_name + 4ULL * (size_t)n_cigar_op
-                    + (((size_t)l_seq + 1ULL) >> 1) + (size_t)l_seq;
-        if (need > (size_t)block_size) { gzclose(gz); return false; }
-        if (flag & (0x100 | 0x800)) continue;
-        ++n_seen;
-        if ((size_t)l_seq >= long_bp) { has_long = true; break; }
-    }
-    int gz_err = Z_OK;
-    gzerror(gz, &gz_err);
-    bool eof_ok = has_long || ((gzeof(gz) != 0) && (gz_err == Z_OK || gz_err == Z_STREAM_END));
-    int close_rc = gzclose(gz);
-    return eof_ok && (has_long || close_rc == Z_OK);
 }
 
 static inline bool is_bam_file(const std::string& path) {
@@ -414,241 +359,6 @@ static inline bool is_bam_file(const std::string& path) {
     return r == 4 && std::memcmp(magic, "BAM\1", 4) == 0;
 }
 
-static inline bool read_fastq_file(const std::string& path, std::vector<std::pair<std::string, std::string>>& out) {
-    if (is_bam_file(path)) return read_bam_zlib(path, out);
-    gzFile gz = gzopen(path.c_str(), "rb");
-    if (!gz) return false;
-    gzbuffer(gz, 1 << 20);
-    std::vector<char> buf(65536);
-    std::string line, seq, qual;
-    while (gz_readline(gz, line, buf)) {
-        if (line.empty()) continue;
-        if (line[0] == '@') {
-            std::string s, p, q;
-            if (!gz_readline(gz, s, buf)) break;
-            if (!gz_readline(gz, p, buf)) break;
-            if (!gz_readline(gz, q, buf)) break;
-            if (s.empty()) continue;
-            s = normalize_seq_keep_n(s);
-            if (q.size() != s.size()) q.assign(s.size(), 'I');
-            out.emplace_back(std::move(s), std::move(q));
-        } else if (line[0] == '>') {
-            // FASTA record (possibly multi-line)
-            if (!seq.empty()) {
-                seq = normalize_seq_keep_n(seq);
-                out.emplace_back(seq, std::string(seq.size(), 'I'));
-                seq.clear();
-            }
-            while (gz_readline(gz, line, buf)) {
-                if (line.empty()) continue;
-                if (line[0] == '>') {
-                    if (!seq.empty()) {
-                        seq = normalize_seq_keep_n(seq);
-                        out.emplace_back(seq, std::string(seq.size(), 'I'));
-                        seq.clear();
-                    }
-                } else {
-                    seq += line;
-                }
-            }
-            if (!seq.empty()) {
-                seq = normalize_seq_keep_n(seq);
-                out.emplace_back(seq, std::string(seq.size(), 'I'));
-                seq.clear();
-            }
-            break;
-        }
-    }
-    int gz_err = Z_OK;
-    gzerror(gz, &gz_err);
-    bool eof_ok = (gzeof(gz) != 0) && (gz_err == Z_OK || gz_err == Z_STREAM_END);
-    int close_rc = gzclose(gz);
-    if (!eof_ok || close_rc != Z_OK) {
-        std::cerr << "[ERROR] Corrupt or truncated compressed input: " << path << "\n";
-        return false;
-    }
-    return true;
-}
-
-// Load reads and canonicalize both read strand and order for 100% bit-exact permutation & RC invariance
-static inline std::vector<RawRead> load_canonical_reads(const std::string& fq1, const std::string& fq2) {
-    std::vector<std::pair<std::string, std::string>> r1, r2;
-    if (!read_fastq_file(fq1, r1)) {
-        std::cerr << "[ERROR] Cannot open or read " << fq1 << "\n";
-        std::exit(2);
-    }
-    bool paired = false;
-    if (!fq2.empty()) {
-        if (!read_fastq_file(fq2, r2)) {
-            std::cerr << "[ERROR] Cannot open paired-end file " << fq2 << "\n";
-            std::exit(2);
-        }
-        if (r2.size() != r1.size()) {
-            std::cerr << "[ERROR] Paired-end read counts differ: " << r1.size() << " vs " << r2.size() << "\n";
-            std::exit(2);
-        }
-        paired = true;
-    }
-
-    struct TempRead {
-        std::string seq;
-        std::string qual;
-        double mean_q;
-        Hash128 h;
-        int orig_idx;
-        int pair_idx;
-        bool flipped;
-    };
-
-    std::vector<TempRead> tmp;
-    tmp.reserve(r1.size() + r2.size());
-
-    auto add_one = [&](std::string& s, std::string& q, int orig_idx, int pair_idx) {
-        std::string sn = normalize_seq_keep_n(s);
-        s.clear(); s.shrink_to_fit();
-        std::string rc = revcomp_keep_n(sn);
-        bool flip = (rc < sn);
-        std::string cs = sanitize_seq(flip ? rc : sn);
-        q.clear(); q.shrink_to_fit();
-        TempRead tr;
-        tr.mean_q = 20.0;
-        tr.h = hash_seq128(cs);
-        tr.seq = std::move(cs);
-        tr.orig_idx = orig_idx;
-        tr.pair_idx = pair_idx;
-        tr.flipped = flip;
-        tmp.push_back(std::move(tr));
-    };
-
-    if (!paired) {
-        for (size_t i = 0; i < r1.size(); ++i) {
-            add_one(r1[i].first, r1[i].second, (int)i, -1);
-        }
-    } else {
-        for (size_t i = 0; i < r1.size(); ++i) {
-            add_one(r1[i].first, r1[i].second, (int)(2 * i), (int)i);
-            add_one(r2[i].first, r2[i].second, (int)(2 * i + 1), (int)i);
-        }
-    }
-    r1.clear(); r1.shrink_to_fit();
-    r2.clear(); r2.shrink_to_fit();
-
-    // For paired reads, build canonical sort key that depends only on the pair's unordered canonical sequences
-    std::vector<int> order(tmp.size());
-    std::iota(order.begin(), order.end(), 0);
-    std::sort(order.begin(), order.end(), [&](int a, int b) {
-        const auto& A = tmp[a];
-        const auto& B = tmp[b];
-        if (A.seq.size() != B.seq.size()) return A.seq.size() < B.seq.size();
-        if (!(A.h == B.h)) return A.h < B.h;
-        if (A.seq != B.seq) return A.seq < B.seq;
-        // Tie-break by mate's canonical hash if paired (order-invariant!)
-        if (paired && A.pair_idx >= 0 && B.pair_idx >= 0) {
-            int ma = (a ^ 1);
-            int mb = (b ^ 1);
-            if (!(tmp[ma].h == tmp[mb].h)) return tmp[ma].h < tmp[mb].h;
-        }
-        return false;
-    });
-
-    // Group-theoretic strand-parity tie-break on exact canonical-sequence duplicate runs:
-    // invariant under any input shuffle AND equivariant under global reverse-complement (`allrc`)!
-    size_t tot_flipped = 0;
-    for (const auto& t : tmp) if (t.flipped) ++tot_flipped;
-    const bool global_maj_flip = (tot_flipped * 2 > tmp.size());
-    for (size_t i = 0; i < order.size(); ) {
-        size_t j = i + 1;
-        const auto& A = tmp[order[i]];
-        while (j < order.size() && tmp[order[j]].seq.size() == A.seq.size() &&
-               tmp[order[j]].h == A.h && tmp[order[j]].seq == A.seq &&
-               (!paired || A.pair_idx < 0 || tmp[order[j]].pair_idx < 0 ||
-                tmp[order[j] ^ 1].h == tmp[order[i] ^ 1].h)) ++j;
-        if (j - i > 1) {
-            size_t c_flip = 0;
-            for (size_t k = i; k < j; ++k) if (tmp[order[k]].flipped) ++c_flip;
-            if (c_flip > 0 && c_flip < (j - i)) {
-                bool first_flip = (c_flip * 2 != (j - i)) ? (c_flip * 2 > (j - i)) : global_maj_flip;
-                std::stable_partition(order.begin() + (ptrdiff_t)i, order.begin() + (ptrdiff_t)j,
-                                      [&](int idx) { return tmp[idx].flipped == first_flip; });
-            }
-        }
-        i = j;
-    }
-
-    std::vector<int> inv_order(tmp.size());
-    for (size_t i = 0; i < order.size(); ++i) inv_order[order[i]] = (int)i;
-
-    std::vector<RawRead> reads(tmp.size());
-    for (size_t i = 0; i < order.size(); ++i) {
-        int oi = order[i];
-        reads[i].seq = std::move(tmp[oi].seq);
-        reads[i].qual = std::move(tmp[oi].qual);
-        reads[i].mean_q = tmp[oi].mean_q;
-        reads[i].h = tmp[oi].h;
-        reads[i].flipped_canon = tmp[oi].flipped;
-        if (paired && tmp[oi].pair_idx >= 0) {
-            int mate_oi = (oi ^ 1);
-            reads[i].mate_id = inv_order[mate_oi];
-            // Original Illumina FR pair: R1 is +, R2 is - (inward-facing).
-            // If neither or both flipped, they remain opposite strands (mate_same_dir = false).
-            // If exactly one flipped, they are now on the same canonical strand (mate_same_dir = true).
-            reads[i].mate_same_dir = (tmp[oi].flipped != tmp[mate_oi].flipped);
-        }
-    }
-    return reads;
-}
-
-// Template: unified unit entering the Fuzzy Overlap Manifold (either long read or short SA-LCP super-read)
-struct Template {
-    int id = 0;
-    std::string seq;
-    RLESeq rle;
-    int regime = 0;
-    double err_rate = 0.01;     // estimated per-base error rate
-    double rle_err_rate = 0.005;// estimated RLE base error rate
-    double hp_sigma = 0.25;     // run-length noise std
-    double weight = 1.0;        // read support weight (1.0 for single long read; depth for super-read)
-    int support_reads = 1;
-    bool is_superread = false;
-    bool is_chimeric = false;
-    bool flipped_canon = false;
-    Hash128 h;
-};
-
-struct MateHyperedge {
-    int u = -1, v = -1;     // template IDs
-    int off_u = 0, off_v = 0;
-    bool dir_u = true, dir_v = true; // orientation of read on template u / v (true = +)
-    bool same_strand = false;        // true if mate reads have same canonical strand on original DNA
-    // For Illumina FR pair: if read1 is on + of u near end, read2 should be on - of v near start
-};
-
-
-// =============================================================================
-// Shared First-Principles Primitives:
-//   1. Exact allele-conditioned without-replacement coalescent LLR
-//   2. Length-Conserving Differential Lifting (LCHIL, dL_raw == 0)
-//   3. Damped sparse signed-edge Ising cavity Belief Propagation
-// =============================================================================
-
-static inline double coalescent_llr_biallelic(
-    bool is_a2_a, bool is_a2_b, int K, int m1, int m2, double ea, double eb
-) {
-    if (K < 2) return 0.0;
-    const double e1a = is_a2_a ? ea : (1.0 - ea);
-    const double e2a = is_a2_a ? (1.0 - ea) : ea;
-    const double e1b = is_a2_b ? eb : (1.0 - eb);
-    const double e2b = is_a2_b ? (1.0 - eb) : eb;
-    const double dK = (double)K;
-    const double dm1 = (double)m1;
-    const double dm2 = (double)m2;
-    const double p_same = (dm1 * e1a * e1b + dm2 * e2a * e2b) / dK;
-    const double p_diff = (dm1 * (dm1 - 1.0) * e1a * e1b +
-                           dm2 * (dm2 - 1.0) * e2a * e2b +
-                           dm1 * dm2 * (e1a * e2b + e2a * e1b)) / (dK * (dK - 1.0));
-    return std::log(std::max(1e-12, p_same) / std::max(1e-12, p_diff));
-}
-
 struct LchilDiff {
     int32_t raw_pos;   // raw-bp coordinate on template u
     int32_t u_tok;     // RLE token index on template u
@@ -657,6 +367,7 @@ struct LchilDiff {
     uint8_t is_neg;    // physical strand of neighbor (0=+, 1=-)
     uint8_t _pad;
     int32_t nb_id;     // caller-assigned neighbor index
+    int32_t v_tok = 0; // RLE token index on neighbor v
 };
 
 struct LchilNonConserving {
@@ -723,7 +434,7 @@ static inline int extract_lchil_from_cigar(
                 if (lv_raw != lu_raw) continue;
 
                 char bu[MAX_RAW_EXP], bv[MAX_RAW_EXP];
-                int32_t tu[MAX_RAW_EXP];
+                int32_t tu[MAX_RAW_EXP], tv[MAX_RAW_EXP];
                 int pu = 0;
                 for (int32_t i = au0; i < au1; ++i) {
                     char ch = RU.bases[i];
@@ -734,7 +445,7 @@ static inline int extract_lchil_from_cigar(
                 for (int32_t j = av0; j < av1; ++j) {
                     char ch = RV.bases[j];
                     uint16_t rn = RV.runs[j];
-                    for (uint16_t r = 0; r < rn; ++r) { bv[pv++] = ch; }
+                    for (uint16_t r = 0; r < rn; ++r) { bv[pv] = ch; tv[pv] = j; ++pv; }
                 }
                 int n_mm = 0;
                 int mm_idx[3];
@@ -757,7 +468,8 @@ static inline int extract_lchil_from_cigar(
                                 base2code(bv[k]),
                                 is_neg,
                                 0,
-                                nb_id
+                                nb_id,
+                                tv[k]
                             });
                         }
                     }
@@ -813,22 +525,24 @@ static inline int extract_lchil_from_cigar(
                         int rv0 = (int)RV.runs[cv - 1], rv1 = (int)RV.runs[cv];
                         if (ru0 != rv0 && (ru0 + ru1 == rv0 + rv1) &&
                             std::abs(ru0 - rv0) == 1 && (ru0 + ru1) <= MAX_RAW_EXP) {
-                            int32_t rp, ut;
+                            int32_t rp, ut, vt;
                             uint8_t rb, ab;
                             if (ru0 == rv0 + 1) {
                                 rp = raw_off_u[cu - 1] + rv0;
                                 ut = cu - 1;
+                                vt = cv;
                                 rb = base2code(RU.bases[cu - 1]);
                                 ab = base2code(RU.bases[cu]);
                             } else {
                                 rp = raw_off_u[cu - 1] + ru0;
                                 ut = cu;
+                                vt = cv - 1;
                                 rb = base2code(RU.bases[cu]);
                                 ab = base2code(RU.bases[cu - 1]);
                             }
                             if (ut >= ib_u && ut < ie_u) ++int_cnt;
                             if (out_diffs) {
-                                out_diffs->push_back({rp, ut, rb, ab, is_neg, 0, nb_id});
+                                out_diffs->push_back({rp, ut, rb, ab, is_neg, 0, nb_id, vt});
                             }
                             last_consumed_u = cu;
                         }

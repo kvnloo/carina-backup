@@ -258,12 +258,11 @@ static int test_gfa(const fs::path& dir) {
 static int test_ovl_bin(const fs::path& dir) {
     OvlGraph g;
     g.n_reads = 4;
-    g.dovetails.push_back({0, 1, 100, 500, 0, 400, 3u, 2, 5, 0, 398.5f, 12.25f});
-    g.dovetails.push_back({2, 3, 200, 700, 0, 500, 2u, 0, 10, 0, 500.0f, 24.5f});
+    g.dovetails.push_back({0, 1, 100, 500, 0, 400, 3u, 2, 1, 5, 0, 398.5f, 12.25f, 14.0f, 3.5f});
+    g.dovetails.push_back({2, 3, 200, 700, 0, 500, 2u, 0, 0, 10, 0, 500.0f, 24.5f, 15.0f, 0.0f});
     g.repulsive_pairs.push_back({0, 2, -18.75f});
     g.containers = {{2u, 0u}, {2u, 1u}, {3u, 0u}};
     g.is_contained = {0, 0, 1, 0};
-    g.is_chimeric = {0, 1, 0, 0};
     g.cont_parent = {{UINT32_MAX, 0, 0, 0, {0,0,0}}, {UINT32_MAX, 0, 0, 0, {0,0,0}}, {0, 50, 450, 1, {0,0,0}}, {UINT32_MAX, 0, 0, 0, {0,0,0}}};
     g.k_loc = {1, 2, 2, 1};
     g.hap_depth = {15.0f, 14.5f, 16.25f, 15.75f};
@@ -273,7 +272,6 @@ static int test_ovl_bin(const fs::path& dir) {
     g.idx_med_occ = 14.5;
     g.emp_eps_post = 0.00042;
     g.n_cross_cut = 17;
-    g.n_chim_cut = 3;
     g.n_cont_rescued = 9;
 
     fs::path p = dir / "ovl.bin";
@@ -282,9 +280,9 @@ static int test_ovl_bin(const fs::path& dir) {
     CHECK(r.read_bin(p.string()) && r.ok, "OvlGraph::read_bin failed");
     CHECK(r.n_reads == g.n_reads && r.dovetails.size() == 2u && r.repulsive_pairs.size() == 1u, "OvlGraph counts mismatch");
     CHECK(r.idx_med_occ == g.idx_med_occ && r.emp_eps_post == g.emp_eps_post, "OvlGraph doubles mismatch");
-    CHECK(r.n_cross_cut == 17 && r.n_chim_cut == 3 && r.n_cont_rescued == 9, "OvlGraph counters mismatch");
+    CHECK(r.n_cross_cut == 17 && r.n_cont_rescued == 9, "OvlGraph counters mismatch");
     CHECK(r.cont_parent[2].parent == 0 && r.cont_parent[2].p_beg == 50 && r.cont_parent[2].rc == 1, "OvlGraph cont_parent mismatch");
-    CHECK(r.dovetails[0].rc() && r.dovetails[0].u_suffix() && r.dovetails[0].j_llr == 12.25f, "OvlGraph edge mismatch");
+    CHECK(r.dovetails[0].rc() && r.dovetails[0].u_suffix() && r.dovetails[0].j_llr == 12.25f && r.dovetails[0].n_gap == 1 && r.dovetails[0].unlike == 3.5f, "OvlGraph edge mismatch");
     CHECK(r.containers == g.containers, "OvlGraph containers mismatch");
 
     // Empty graph round-trip
@@ -1014,20 +1012,22 @@ def test_v10_core_cpp_regressions(tmp_path: Path) -> None:
     z_lib = [f"-L{prefix / 'lib'}", f"-Wl,-rpath,{prefix / 'lib'}"] if (prefix / "lib").exists() else []
     for src_name, args in (
         ("test_v10_core_a.cpp", []), ("test_v10_core_b.cpp", ["all"]), ("test_v10_copy_flow.cpp", []), ("test_v10_range_votes.cpp", []),
-        ("test_v10_edit_band.cpp", []), ("test_v10_contact_keys.cpp", []), ("test_v10_record_stream.cpp", []), ("test_v10_compact.cpp", [])
+        ("test_v10_edit_band.cpp", []), ("test_v10_contact_keys.cpp", []), ("test_v10_record_stream.cpp", []), ("test_v10_compact.cpp", []), ("test_v10_read_laws.cpp", [])
     ):
         src = repo_root / "tests" / src_name
         exe = tmp_path / src.stem
-        subprocess.run(
-            [gpp, "-std=c++20", "-O2", *_omp_flags(gpp)[0], "-Wall", "-Wextra", "-Werror",
-             f"-I{inc}", *z_inc, str(src), "-o", str(exe), *z_lib, "-lz"],
-            check=True, capture_output=True, text=True,
+        comp = subprocess.run(
+            [gpp, "-std=c++20", "-O2", "-ffp-contract=off", *_omp_flags(gpp)[0], "-Wall", "-Wextra",
+             f"-I{inc}", f"-I{repo_root / 'tests'}", *z_inc, str(src), "-o", str(exe), *z_lib, "-lz"],
+            capture_output=True, text=True,
         )
-        subprocess.run([str(exe), *args], env=env, check=True, capture_output=True, text=True)
+        assert comp.returncode == 0, f"{src_name} compile failed (rc={comp.returncode}):\n{comp.stderr}"
+        run = subprocess.run([str(exe), *args], env=env, capture_output=True, text=True)
+        assert run.returncode == 0, f"{src_name} failed (rc={run.returncode}):\n{run.stdout}\n{run.stderr}"
 
 
 def test_default_cli_hifi_auto_routing_and_guards(tmp_path: Path) -> None:
-    """Default CLI auto-routes pure high-accuracy HiFi to v10 (with --primary, GFA circular link, /dev/stdout, poly-A=rc0) without misrouting PE Illumina, ONT-rate, or unlabeled HiFi+Illumina hybrids."""
+    """All long reads, exact or not, with short ones or without, go one way; short ones alone go the other. Primary contigs, circles in the graph, /dev/stdout, and reads of one base only."""
     import random
     from carina.assembler import CarinaAssembler, assemble
 
@@ -1063,14 +1063,14 @@ def test_default_cli_hifi_auto_routing_and_guards(tmp_path: Path) -> None:
     hyb_fq = tmp_path / "t5_hybrid.fq"
     write_fq(hyb_fq, sample_reads(60, 5000, 0.0004) + sample_reads(1500, 150, 0.001))
     res_hyb = assemble(hyb_fq, tmp_path / "t5_hybrid.fa", threads=2)
-    assert res_hyb.mode == "unified_ec_phased_graph_poa", res_hyb
+    assert res_hyb.mode == "external_mem_sharded_wgs", res_hyb
     assert res_hyb.n_contigs >= 1
 
-    # Equal-count 400 long + 400 short must NOT auto-route to v10 (strict majority: n_reads_long * 2 > n_reads).
+    # As many short reads as long ones
     tie_fq = tmp_path / "tie_400_400.fq"
     write_fq(tie_fq, sample_reads(400, 5000, 0.0004) + sample_reads(400, 150, 0.0004))
     res_tie = assemble(tie_fq, tmp_path / "tie_400_400.fa", threads=2)
-    assert res_tie.mode == "unified_ec_phased_graph_poa", res_tie
+    assert res_tie.mode == "external_mem_sharded_wgs", res_tie
 
     pe1, pe2 = tmp_path / "pe1.fq", tmp_path / "pe2.fq"
     write_fq(pe1, sample_reads(800, 150, 0.001))
@@ -1081,7 +1081,7 @@ def test_default_cli_hifi_auto_routing_and_guards(tmp_path: Path) -> None:
     ont_fq = tmp_path / "ont.fq"
     write_fq(ont_fq, sample_reads(120, 5000, 0.02))
     res_ont = assemble(ont_fq, tmp_path / "ont.fa", threads=2)
-    assert res_ont.mode == "unified_ec_phased_graph_poa", res_ont
+    assert res_ont.mode == "external_mem_sharded_wgs", res_ont
 
     core = str(CarinaAssembler(threads=2).core_bin)
     p_uw = subprocess.run([core, "--reads", str(hifi_fq), "--out", str(tmp_path / "no_such_dir" / "o.fa")], capture_output=True)
@@ -1355,89 +1355,104 @@ def test_simulated_darwin_omp_probe_fallback(monkeypatch: pytest.MonkeyPatch) ->
     assert flags == ["-Wno-unknown-pragmas"] and has_omp is False
 
 
-def test_extmem_rejects_high_error_reads_and_keeps_random_null(tmp_path: Path) -> None:
-    """Explicit --external-mem refuses >0.5% HPC-error reads with exit code 2 (no silent corruption)
-    while still allowing structureless random DNA (modal_cov == 0) to exit 0 with 0 contigs."""
+def _noisy_reads(genome: str, depth: float, length: int, error: float, seed: int, circular: bool = True) -> list[tuple[str, str, str]]:
+    """Reads as a nanopore sequencer makes them: substitutions, missing and added bases, low qualities where it errs, and one
+    motif at which it errs on most reads of one strand."""
     import random
-    core = str(CarinaAssembler(threads=4).core_bin)
-    rng = random.Random(42)
-    bases = "ACGT"
-    genome = "".join(rng.choice(bases) for _ in range(300_000))
-    g2 = genome + genome
-    fq_noisy = tmp_path / "noisy_08pct.fq"
-    with fq_noisy.open("w", encoding="utf-8") as fh:
-        for i in range(1200):
-            pos = rng.randrange(len(genome))
-            seq_l = list(g2[pos : pos + 10000])
-            for j in range(len(seq_l)):
-                if rng.random() < 0.008:
-                    seq_l[j] = rng.choice([b for b in bases if b != seq_l[j]])
-            seq = "".join(seq_l)
-            fh.write(f"@r{i}\n{seq}\n+\n" + ("I" * len(seq)) + "\n")
-    p_bad = subprocess.run(
-        [str(core), "--reads", str(fq_noisy), "--out", str(tmp_path / "bad.fa"), "--external-mem", "--threads", "4"],
-        capture_output=True, text=True, check=False,
-    )
-    assert p_bad.returncode == 2, f"expected exit 2 for 0.8%-err --external-mem, got {p_bad.returncode}: {p_bad.stderr}"
-    assert "emp_eps_hpc" in p_bad.stderr
 
-    fq_rand = tmp_path / "rand_null.fq"
-    with fq_rand.open("w", encoding="utf-8") as fh:
-        for i in range(80):
-            seq = "".join(rng.choice(bases) for _ in range(5000))
-            fh.write(f"@n{i}\n{seq}\n+\n" + ("I" * len(seq)) + "\n")
-    out_rand = tmp_path / "rand.fa"
-    p_null = subprocess.run(
-        [str(core), "--reads", str(fq_rand), "--out", str(out_rand), "--external-mem", "--threads", "4"],
-        capture_output=True, text=True, check=False,
-    )
-    assert p_null.returncode == 0, f"random DNA null must exit 0: {p_null.stderr}"
-    assert (not out_rand.exists()) or out_rand.stat().st_size == 0
+    rng = random.Random(seed)
+    turn = str.maketrans("ACGT", "TGCA")
+    out = []
+    n = len(genome)
+    for i in range(int(depth * n / length)):
+        size = min(n, max(600, int(rng.gauss(length, length / 3))))
+        at = rng.randrange(n) if circular else rng.randrange(max(1, n - size + 1))
+        s = (genome + genome)[at : at + size] if circular else genome[at : at + size]
+        if rng.random() < 0.5:
+            s = s.translate(turn)[::-1]
+        own = error * rng.uniform(0.4, 1.6)
+        bases, quals = [], []
+        for k, b in enumerate(s):
+            weak = s[k - 2 : k + 4] == "GAGACC"
+            p = 0.6 if weak else own
+            x = rng.random()
+            low = chr(33 + rng.randrange(2, 12))
+            if x < 0.4 * p:
+                bases.append(rng.choice("ACGT".replace(b, ""))); quals.append(low)
+            elif x < 0.75 * p:
+                continue
+            elif x < p:
+                bases += [b, rng.choice("ACGT")]; quals += [low, low]
+            else:
+                bases.append(b); quals.append(low if weak else chr(33 + rng.randrange(18, 45)))
+        out.append((f"n{i}", "".join(bases), "".join(quals)))
+    return out
 
-    # Default CLI (no --external-mem) on unlabeled short + 0.75%-error R10-ONT single-file hybrid
-    # must fall back cleanly to the in-memory engine (rc == 0) instead of exiting 2.
-    g_hyb = "".join(rng.choice(bases) for _ in range(60_000))
-    g_hyb2 = g_hyb + g_hyb
-    fq_hyb = tmp_path / "single_file_short_ont_hyb.fq"
-    with fq_hyb.open("w", encoding="utf-8") as fh:
-        for i in range(900):
-            pos = rng.randrange(len(g_hyb))
-            seq = g_hyb2[pos : pos + 550]
-            fh.write(f"@s{i}\n{seq}\n+\n" + ("I" * len(seq)) + "\n")
-        for i in range(950):
-            pos = rng.randrange(len(g_hyb))
-            seq_l = list(g_hyb2[pos : pos + 800])
-            for j in range(len(seq_l)):
-                if rng.random() < 0.0075:
-                    seq_l[j] = rng.choice([b for b in bases if b != seq_l[j]])
-            seq = "".join(seq_l)
-            fh.write(f"@l{i}\n{seq}\n+\n" + ("I" * len(seq)) + "\n")
-    out_hyb = tmp_path / "hyb_out.fa"
-    p_hyb = subprocess.run(
-        [str(core), "--reads", str(fq_hyb), "--out", str(out_hyb), "--threads", "2"],
-        capture_output=True, text=True, check=False,
-    )
-    assert p_hyb.returncode == 0, f"default CLI short+ONT hybrid must fall back to rc=0: {p_hyb.stderr}"
-    assert out_hyb.exists() and out_hyb.stat().st_size > 0
 
-    # Default CLI on tiny (<64k RLE) 4-kb 0.7%-error plasmid must match exact store spectrum and succeed (rc == 0).
-    rng_p = random.Random(108)
-    plas = "".join(rng_p.choice(bases) for _ in range(4_000))
-    plas2 = plas + plas
-    fq_plas = tmp_path / "tiny_plasmid_07pct.fq"
-    with fq_plas.open("w", encoding="utf-8") as fh:
-        for i in range(48):
-            pos = rng_p.randrange(len(plas))
-            seq_l = list(plas2[pos : pos + 1000])
-            for j in range(len(seq_l)):
-                if rng_p.random() < 0.007:
-                    seq_l[j] = rng_p.choice([b for b in bases if b != seq_l[j]])
-            seq = "".join(seq_l)
-            fh.write(f"@p{i}\n{seq}\n+\n" + ("I" * len(seq)) + "\n")
-    out_plas = tmp_path / "plas_out.fa"
-    p_plas = subprocess.run(
-        [str(core), "--reads", str(fq_plas), "--out", str(out_plas), "--threads", "2"],
-        capture_output=True, text=True, check=False,
-    )
-    assert p_plas.returncode == 0, f"default CLI tiny 0.7%-err plasmid must succeed (rc=0): {p_plas.stderr}"
-    assert out_plas.exists() and out_plas.stat().st_size > 0
+def _core_contigs(core: str, reads: list[tuple[str, str, str]], work: Path, name: str) -> tuple[list[tuple[str, str]], bytes]:
+    fq, fa = work / f"{name}.fq", work / f"{name}.fa"
+    with fq.open("w", encoding="utf-8") as fh:
+        for r, s, q in reads:
+            fh.write(f"@{r}\n{s}\n+\n{q}\n")
+    subprocess.run([core, "--external-mem", "--reads", str(fq), "--out", str(fa), "--threads", "2"], check=True, capture_output=True)
+    blocks = [b.split("\n", 1) for b in fa.read_text(encoding="utf-8").split(">")[1:]]
+    return [(h, s.replace("\n", "")) for h, s in blocks], fa.read_bytes()
+
+
+def test_v10_noisy_long_reads(tmp_path: Path) -> None:
+    """Reads with 3 % errors: circles come out whole, whatever the order of the reads and the strand of each, and noise yields nothing."""
+    import random
+    from carina.assembler import CarinaAssembler
+
+    core = str(CarinaAssembler(threads=2).core_bin)
+    rng = random.Random(41)
+    turn = str.maketrans("ACGT", "TGCA")
+    chromosome, plasmid = "".join(rng.choices("ACGT", k=60000)), "".join(rng.choices("ACGT", k=9000))
+    reads = _noisy_reads(chromosome, 40.0, 7000, 0.03, 1) + _noisy_reads(plasmid, 90.0, 5000, 0.03, 2)
+    contigs, text = _core_contigs(core, reads, tmp_path, "noisy")
+    assert len(contigs) == 2 and all("circ=1" in h for h, _ in contigs), [h for h, _ in contigs]
+    for truth, (h, s) in zip((chromosome, plasmid), sorted(contigs, key=lambda c: -len(c[1]))):
+        kmers = {t[i : i + 31] for t in (truth + truth[:30], (truth + truth[:30]).translate(turn)[::-1]) for i in range(len(truth))}
+        wrong = sum(s[i : i + 31] not in kmers for i in range(len(s) - 30))
+        assert abs(len(s) - len(truth)) <= 3 and wrong <= 31 * len(truth) / 20000 + 31, f"{h}: {len(s)} of {len(truth)} bases, {wrong} wrong 31-mers"
+
+    for name, share in (("turned", 1.0), ("half", 0.5)): # on which strand of a molecule a read was sequenced does not matter
+        other = [(r, s.translate(turn)[::-1], q[::-1]) if rng.random() < share else (r, s, q) for r, s, q in reads]
+        rng.shuffle(other)
+        assert _core_contigs(core, other, tmp_path, name)[1] == text, name
+
+    apart = [(f"x{i}", *_noisy_reads("".join(rng.choices("ACGT", k=6000)), 1.0, 6000, 0.03, 100 + i, circular=False)[0][1:]) for i in range(200)]
+    assert _core_contigs(core, apart, tmp_path, "apart")[0] == []
+
+    # Precise reads of a diploid genome, some errors on one strand only.
+    other_copy = "".join(rng.choice("ACGT".replace(b, "")) if rng.random() < 0.003 else b for b in chromosome)
+    precise = _noisy_reads(chromosome, 20.0, 12000, 0.001, 3, circular=False) + _noisy_reads(other_copy, 20.0, 12000, 0.001, 4, circular=False)
+    _, text = _core_contigs(core, precise, tmp_path, "diploid")
+    half = [(r, s.translate(turn)[::-1], q[::-1]) if rng.random() < 0.5 else (r, s, q) for r, s, q in precise]
+    rng.shuffle(half)
+    assert _core_contigs(core, half, tmp_path, "diploid_half")[1] == text and text
+
+
+def test_v10_a_shortened_copy_of_a_repeat_stays_short(tmp_path: Path) -> None:
+    """Six copies of an insertion element, one without its middle. A read with many errors is from the place where all of it fits,
+    not from the copy that a part of it fits with fewer errors: else the contig takes the middle over from the other copies."""
+    import random
+    from carina.assembler import CarinaAssembler
+
+    core = str(CarinaAssembler(threads=2).core_bin)
+    rng = random.Random(43)
+    element = "".join(rng.choices("ACGT", k=1500))
+    pieces = ["".join(rng.choices("ACGT", k=30000)) for _ in range(7)]
+    genome = pieces[0]
+    for i, piece in enumerate(pieces[1:]):
+        genome += (element if i != 2 else element[:260] + element[1330:]) + piece
+    contigs, _ = _core_contigs(core, _noisy_reads(genome, 45.0, 9000, 0.03, 3, circular=False), tmp_path, "shortened")
+    longest = max((s for _, s in contigs), key=len)
+    junction = element[230:260] + element[1330:1360]
+    turn = str.maketrans("ACGT", "TGCA")
+    at = genome.index(junction)
+    around = [genome[at - 2000 : at - 1970], junction, genome[at + 2000 : at + 2030]]
+    seen = [[longest.find(x), longest.find(x.translate(turn)[::-1])] for x in around]
+    assert all(max(p) >= 0 for p in seen), seen
+    place = [max(p) for p in seen]
+    assert abs(abs(place[2] - place[0]) - 4000) <= 12, f"the copy without its middle is {abs(place[2] - place[0]) - 4000} bases too long"

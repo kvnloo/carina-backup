@@ -4,12 +4,16 @@
 #include "carina/v10/hap_ec.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <random>
+#include <set>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -178,6 +182,103 @@ std::string binary(int i) {
     while (i > 1) { s.push_back(i & 1 ? 'A' : 'G'); i /= 2; }
     return s;
 }
+// Reads with the same sequence differ from another one in the same way, wherever their seeds are, and wherever they begin and end.
+void one_alignment_from_any_seed(std::mt19937_64& rng) {
+    using carina::RLESeq;
+    std::size_t differences = 0, apart = 0;
+    for (int trial = 0; trial < 60; ++trial) {
+        std::string truth, noisy;
+        auto other = [&](char than) { char c; do c = "ACGT"[rng() & 3]; while (c == than); return c; };
+        while (truth.size() < 6000) {
+            if (!truth.empty() && rng() % 60 == 0) { const char x = other(truth.back()), y = other(x); for (int k = 3 + int(rng() % 9); k > 0; --k) { truth += x; truth += y; } }
+            else truth += truth.empty() ? 'A' : other(truth.back()); // every run is one base long
+        }
+        for (const char c : truth) {
+            const auto p = rng() % 1000;
+            if (p >= 27) noisy += p < 54 ? other(c) : c; // else it is lost
+            if (p >= 54 && p < 81) noisy += "ACGT"[rng() & 3];
+        }
+        const RLESeq u = carina::rle_encode(noisy);
+        constexpr int from = 1500, to = 4500, seed = 15; // both pieces of the truth have this part
+        const std::array<int, 2> begins{0, from};
+        const std::array<RLESeq, 2> v{carina::rle_encode(truth.substr(0, to)), carina::rle_encode(truth.substr(from))};
+        std::array<std::set<std::array<int, 3>>, 2> differ;
+        bool aligned = true;
+        for (int x = 0; x < 2; ++x) { // the one has a seed near its end only, the other near its beginning
+            std::vector<std::pair<int32_t, int32_t>> seeds;
+            for (int k = 0; k < 400 && seeds.empty(); ++k) {
+                const int at = x == 0 ? int(v[0].bases.size()) - seed - 200 - k : 200 + k;
+                const auto found = u.bases.find(v[x].bases.substr(std::size_t(at), seed));
+                if (found != std::string::npos && u.bases.find(v[x].bases.substr(std::size_t(at), seed), found + 1) == std::string::npos && std::abs(int(found) - (at + begins[x])) < 300) seeds.push_back({int32_t(found), at});
+            }
+            carina_ext::FastAln out;
+            carina::v10::AlnScratchV10 scratch;
+            if (seeds.empty() || !carina::v10::align_rle_pair_v10(u, v[x], seeds, seed, 1000, 0.3, out, scratch)) { aligned = false; break; }
+            int a = out.u_beg, b = out.v_beg;
+            for (const std::uint32_t c : out.cigar) for (std::uint32_t k = c >> 2; k > 0; --k) {
+                const int op = int(c & 3u), place = b + begins[x];
+                if ((op != 0 || u.bases[std::size_t(a)] != v[x].bases[std::size_t(b)]) && place >= from + 100 && place < to - 100) differ[x].insert({a, place, op});
+                a += op != 1;
+                b += op != 2;
+            }
+            if (a != out.u_end || b != out.v_end) throw std::runtime_error("an alignment does not end where it says");
+        }
+        if (!aligned) continue;
+        differences += differ[0].size();
+        for (const auto& d : differ[0]) apart += differ[1].count(d) == 0;
+        for (const auto& d : differ[1]) apart += differ[0].count(d) == 0;
+    }
+    std::cout << "of " << differences << " differences from a noisy read, " << apart << " are not the same for both copies" << std::endl;
+    if (differences < 5000 || 200 * apart > differences) throw std::runtime_error("copies of one sequence are aligned in different ways");
+}
+// Where two bases alternate only the lengths of the runs tell at which place something is missing, and whether two reads are the same at all.
+void lengths_tell_where_bases_alternate(std::mt19937_64& rng) {
+    using carina::RLESeq;
+    auto random = [&](std::size_t n) { std::string s; while (s.size() < n) s += "ACGT"[rng() & 3]; return s; };
+    auto alternate = [&](int n) { std::vector<int> runs; for (int k = 0; k < n; ++k) { const auto p = rng() % 10; runs.push_back(p < 5 ? 1 : p < 8 ? 2 : 3); } return runs; };
+    auto spelled = [](const std::vector<int>& runs) { std::string s; for (std::size_t k = 0; k < runs.size(); ++k) s.append(std::size_t(runs[k]), k % 2 ? 'T' : 'A'); return s; };
+    constexpr int seed = 15, flank = 2000, n = 400;
+    auto align = [&](const RLESeq& u, const RLESeq& v, carina_ext::FastAln& out) { // seeds near either end
+        std::vector<std::pair<int32_t, int32_t>> seeds;
+        for (const int back : {0, 1}) for (int k = 300; k < 900; k += 50) {
+            const auto at = back ? v.bases.size() - std::size_t(k) : std::size_t(k), found = u.bases.find(v.bases.substr(at, seed));
+            if (found != std::string::npos && u.bases.find(v.bases.substr(at, seed), found + 1) == std::string::npos) seeds.push_back({int32_t(found), int32_t(at)});
+        }
+        carina::v10::AlnScratchV10 scratch;
+        return carina::v10::align_rle_pair_v10(u, v, seeds, seed, 500, 0.1, out, scratch);
+    };
+    int astray = 0, all = 0, whole = 0, ended = 0;
+    constexpr int trials = 50;
+    for (int trial = 0; trial < trials; ++trial) {
+        const std::string left = random(flank) + "CG", right = "CG" + random(flank);
+        const std::vector<int> runs = alternate(n);
+        const RLESeq u = carina::rle_encode(left + spelled(runs) + right);
+        // Two runs less, and further on two more; and one in ten has another length.
+        const int less = 100 + int(rng() % 40), more = less + 100 + int(rng() % 60);
+        std::vector<int> changed(runs.begin(), runs.begin() + less);
+        changed.insert(changed.end(), runs.begin() + less + 2, runs.begin() + more);
+        changed.insert(changed.end(), {2, 1});
+        changed.insert(changed.end(), runs.begin() + more, runs.end());
+        for (int& r : changed) if (rng() % 10 == 0) ++r;
+        const RLESeq v = carina::rle_encode(left + spelled(changed) + right);
+        carina_ext::FastAln out;
+        if (!align(u, v, out)) continue;
+        whole += out.u_beg < 50 && out.u_end + 50 > int(u.bases.size());
+        const int first = int(carina::rle_encode(left).bases.size());
+        int a = out.u_beg, b = out.v_beg;
+        for (const std::uint32_t c : out.cigar) for (std::uint32_t k = c >> 2; k > 0; --k) {
+            const int op = int(c & 3u), at = a - first;
+            if (at >= 0 && at < n && (at < less || at >= less + 2)) { ++all; astray += op != 0 || b - a != (at < less || at >= more ? 0 : -2); }
+            a += op != 1;
+            b += op != 2;
+        }
+        // Another stretch of this kind, longer by some runs.
+        const RLESeq w = carina::rle_encode(left + spelled(alternate(n + 2 * int(rng() % 10))) + right);
+        if (align(u, w, out)) ended += out.u_end - out.u_beg < first + 100 && (out.u_beg < 50 || out.u_end + 50 > int(u.bases.size()));
+    }
+    std::cout << "alternate bases: " << astray << " of " << all << " runs out of step; " << whole << " of " << trials << " alignments of the same sequence are whole, " << ended << " of different ones end" << std::endl;
+    if (20 * astray > all || whole != trials || ended != trials) throw std::runtime_error("lengths of runs do not tell where bases alternate");
+}
 } // namespace
 
 int main() {
@@ -262,6 +363,8 @@ int main() {
             check(a, b, half, false, 12);
         }
     }
+    one_alignment_from_any_seed(rng);
+    lengths_tell_where_bases_alternate(rng);
     std::cout << "checked " << cases << " grids, " << cells << " cells, "
               << stopped << " early stops, " << traced << " traces\n";
 }

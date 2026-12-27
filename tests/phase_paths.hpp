@@ -357,7 +357,7 @@ static bool refine_case(int n, int flags, int vote, bool crossing, int& circular
         const int j = crossing ? n - i - 1 : i;
         const int x = port(0, i, 0), y = port(0, i + 1, 1);
         const int a = port(1, j, 0), b = port(1, j + 1, 1);
-        for (const auto& link : {key(x, b), key(y, a)}) e.possible.push_back({link, 3000, 0, 0.0f});
+        for (const auto& link : {key(x, b), key(y, a)}) e.possible.push_back({link, 3000, 0, 0.0f, 0.0f});
         const bool change = !crossing && vote < 0;
         expected.insert(key(x, change ? b : y));
         expected.insert(key(a, change ? y : b));
@@ -895,11 +895,14 @@ void check(const Strings& raw, const Strings& consensus, const std::vector<int64
     using carina::v10::read_choice::differences;
     require(differences(a, b, 1) == expected);
     require(differences(a, b, 4, 1) == expected);
-    require(carina::v10::select_reads(a, b, dir + ".chosen", 4));
+    carina::v10::FirstReading first; // one base changed in every read
+    for (uint32_t i = 0; i < raw.size(); ++i) first.add({{i, i % 4, i % 3, 0}}, raw[i].size());
+    require(carina::v10::select_reads(a, b, dir + ".chosen", 4, first));
     for (size_t i = 0; i < raw.size(); ++i) {
         std::string observed;
         b.decode_seq(i, observed);
         require(observed == (expected[i] > 0 ? raw[i] : consensus[i]));
+        require(expected[i] > 0 ? first.changes(i) == 0 : first.changes(i) == 1 && first.find(i, i) && first.find(i, i)->base == i % 4);
         require(a.meta[i].h == b.meta[i].h && a.meta[i].flags == b.meta[i].flags);
         require(a.meta[i].regime == b.meta[i].regime && a.meta[i].trio_hap == b.meta[i].trio_hap);
     }

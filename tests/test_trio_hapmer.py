@@ -1,4 +1,4 @@
-"""Truth-scored unit and integration tests for CARINA v0.4.0 trio/duo hap-mer phasing and native uBAM ingestion."""
+"""Truth-scored unit and integration tests for trio and duo hap-mer phasing and native uBAM ingestion."""
 from __future__ import annotations
 
 import hashlib
@@ -180,7 +180,7 @@ def test_trio_duo_short_parents_ubam_and_purity(tmp_path: Path) -> None:
         threads=8,
     )
     assert res_t.trio_mode == "full_trio"
-    assert res_t.stats["trio_cross_hap_cuts"] > 0
+    assert res_t.stats["pat_hapmers"] > 0 and res_t.stats["mat_hapmers"] > 0
     _, bp1, mix1, pat1 = _purity(tmp_path / "trio_h1.fa", pat_u, mat_u)
     _, bp2, mix2, pat2 = _purity(tmp_path / "trio_h2.fa", pat_u, mat_u)
     assert bp1 >= 240000 and bp2 >= 240000
@@ -221,7 +221,7 @@ def test_trio_duo_short_parents_ubam_and_purity(tmp_path: Path) -> None:
         out_hap1=tmp_path / "duo_mat_h1.fa", out_hap2=tmp_path / "duo_mat_h2.fa",
         threads=8,
     )
-    assert res_dm.stats["trio_cross_hap_cuts"] > 0
+    assert res_dm.trio_mode == "duo_maternal" and res_dm.stats["pat_hapmers"] > 0 and res_dm.stats["mat_hapmers"] > 0
     _, dbp1, dmix1, dpat1 = _purity(tmp_path / "duo_mat_h1.fa", pat_u, mat_u)
     _, dbp2, dmix2, dpat2 = _purity(tmp_path / "duo_mat_h2.fa", pat_u, mat_u)
     assert dbp1 >= 240000 and dbp2 >= 240000
@@ -356,7 +356,7 @@ def test_mixed_length_ubam_peek_order_independent(tmp_path: Path) -> None:
     res_fq = assemble(fq_1001, tmp_path / "out_fq.fa", threads=2)
     res_empty = assemble(empty_bam, tmp_path / "out_empty.fa", threads=2)
 
-    assert res_1001.mode == res_1000.mode == res_fq.mode == "unified_ec_phased_graph_poa"
+    assert res_1001.mode == res_1000.mode == res_fq.mode == "external_mem_sharded_wgs"
     assert res_1001.n_contigs >= 1 and res_1001.total_bp > 0
     assert res_1001.fasta_path.read_bytes() == res_1000.fasta_path.read_bytes() == res_fq.fasta_path.read_bytes()
     assert res_empty.n_contigs == 0

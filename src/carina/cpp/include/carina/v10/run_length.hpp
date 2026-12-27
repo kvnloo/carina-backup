@@ -8,31 +8,31 @@
 
 namespace carina::v10 {
 
-// One length at which reads show a homopolymer, with the weight of the reads that show it: on the strand of the contig
-// and on the other one.
+// One length at which reads show a homopolymer, with the weight of the reads that show it.
 struct RunObservation {
     int32_t len = 0;
-    uint32_t w[2] = {0u, 0u};
+    uint32_t weight = 0u;
 };
 
-// How often a homopolymer of one length is taken for one of another length. Rare lengths borrow from the next shorter
+// How often a homopolymer of one length is taken for one of another length, by base pair: which of the two strands was read is not
+// asked. Rare lengths borrow from the next shorter
 // one, with the strength that makes the counts of all lengths most likely.
 class RunLengthTable {
 public:
+    static constexpr int kPairs = 2;     // A or T, C or G
     static constexpr int kRows = 256;    // lengths from here on share their frequencies
     static constexpr int kShift = 63;    // larger differences count as this one
     static constexpr int kCols = 2 * kShift + 1;
     static constexpr uint32_t kRead = 16u; // votes come in sixteenths of a read
     using Counts = std::vector<int64_t>;
 
-    Counts n; // weight by kind, true length and difference shown
+    Counts n = Counts((size_t)kPairs * kRows * kCols, 0); // weight by pair, true length and difference shown
 
-    explicit RunLengthTable(int n_kinds) : n((size_t)n_kinds * kRows * kCols, 0), kinds_(n_kinds), cost_(n.size(), 0) {}
-
-    static size_t at(uint32_t kind, int len, int shown) {
-        return ((size_t)kind * kRows + (size_t)std::min(len, kRows - 1)) * kCols + (size_t)(std::clamp(shown - len, -kShift, kShift) + kShift);
+    static size_t at(uint8_t base, int len, int shown) {
+        const size_t pair = std::min<size_t>(base, 3u - base);
+        return (pair * kRows + (size_t)std::min(len, kRows - 1)) * kCols + (size_t)(std::clamp(shown - len, -kShift, kShift) + kShift);
     }
-    int64_t cost(uint32_t kind, int len, int shown) const { return cost_[at(kind, len, shown)]; } // -ln of the frequency
+    int64_t cost(uint8_t base, int len, int shown) const { return cost_[at(base, len, shown)]; } // -ln of the frequency
     int64_t total(const Counts& c) const {
         int64_t sum = 0;
         for (size_t i = 0; i < c.size(); ++i) sum += c[i] * cost_[i];
@@ -48,15 +48,14 @@ public:
 
 private:
     static constexpr double kUnit = 1048576.0; // one nat in fixed point: sums do not depend on their order
-    int kinds_;
-    Counts cost_;
+    Counts cost_ = Counts(n.size(), 0);
 
     static double anything(int d) { return std::ldexp(1.0, -std::abs(d)); }
 
     // Frequencies of the differences at length `len`: those counted, `strength` further reads that behave as at the next
     // shorter length, and one read that may show anything. Returns the log-evidence of the counts.
-    double row(uint32_t kind, int len, double strength, std::vector<double>& p, bool keep) {
-        const int64_t* c = n.data() + at(kind, len, len - kShift);
+    double row(uint8_t base, int len, double strength, std::vector<double>& p, bool keep) {
+        const int64_t* c = n.data() + at(base, len, len - kShift);
         const int lo = std::max(-kShift, 1 - len); // a run has at least one base
         double before = 0.0, any = 0.0, all = 0.0, evidence = 0.0;
         for (int d = lo; d <= kShift; ++d) { before += p[(size_t)(d + kShift)]; any += anything(d); all += (double)c[d + kShift]; }
@@ -66,19 +65,17 @@ private:
             const double prior = strength * q / before + anything(d) / any, k = (double)c[d + kShift] / kRead;
             if (k > 0.0 && !keep) evidence += std::lgamma(k + prior) - std::lgamma(prior);
             q = (k + prior) / (all + strength + 1.0);
-            if (keep) cost_[at(kind, len, len + d)] = (int64_t)std::llround(-std::log(q) * kUnit);
+            if (keep) cost_[at(base, len, len + d)] = (int64_t)std::llround(-std::log(q) * kUnit);
         }
         return keep || all == 0.0 ? 0.0 : evidence + std::lgamma(strength + 1.0) - std::lgamma(all + strength + 1.0);
     }
     double rows(double strength, bool keep) {
-        std::vector<double> e((size_t)kinds_, 0.0), p((size_t)kCols);
-        for (int k = 0; k < kinds_; ++k) {
-            for (int d = -kShift; d <= kShift; ++d) p[(size_t)(d + kShift)] = anything(d);
-            for (int len = 1; len < kRows; ++len) e[(size_t)k] += row((uint32_t)k, len, strength, p, keep);
-        }
-        std::sort(e.begin(), e.end()); // the same sum whichever strand is called forward
+        std::vector<double> p((size_t)kCols);
         double sum = 0.0;
-        for (double x : e) sum += x;
+        for (uint8_t base = 0; base < kPairs; ++base) {
+            for (int d = -kShift; d <= kShift; ++d) p[(size_t)(d + kShift)] = anything(d);
+            for (int len = 1; len < kRows; ++len) sum += row(base, len, strength, p, keep);
+        }
         return sum;
     }
 };
@@ -96,13 +93,13 @@ private:
 // =============================================================================
 class RunLengthModel {
 public:
-    // `o` is sorted by length; `base` is the base on the strand of the contig; `now` is its present length (0: none).
+    // `o` is sorted by length; `now` is the present length of the contig (0: none).
     int call(uint8_t base, const std::vector<RunObservation>& o, int now, int64_t* cost = nullptr) const {
         int best = 0;
         int64_t best_cost = INT64_MAX;
         auto consider = [&](int len) {
-            int64_t c = now > 0 ? (int64_t)RunLengthTable::kRead * contig_.cost(pair_of(base), len, now) : 0;
-            for (const auto& y : o) c += (int64_t)y.w[0] * reads_.cost(base, len, y.len) + (int64_t)y.w[1] * reads_.cost(3u - base, len, y.len);
+            int64_t c = now > 0 ? (int64_t)RunLengthTable::kRead * contig_.cost(base, len, now) : 0;
+            for (const auto& y : o) c += (int64_t)y.weight * reads_.cost(base, len, y.len);
             if (c < best_cost || (c == best_cost && len > best)) { best_cost = c; best = len; } // of two equally likely ones the longer: losses are commoner
         };
         for (const auto& x : o) consider(x.len);
@@ -166,7 +163,7 @@ public:
             #pragma omp for schedule(dynamic, 4) nowait
             for (uint64_t k = 0; k < n_blocks; ++k) {
                 each(k, all, [&](uint64_t, uint8_t base, const std::vector<RunObservation>& o, int is) {
-                    b[RunLengthTable::at(pair_of(base), o.size() == 1 ? o[0].len : call(base, o, 0), is)] += RunLengthTable::kRead;
+                    b[RunLengthTable::at(base, o.size() == 1 ? o[0].len : call(base, o, 0), is)] += RunLengthTable::kRead;
                 });
             }
             #pragma omp critical
@@ -176,20 +173,15 @@ public:
     }
 
 private:
-    RunLengthTable reads_ = RunLengthTable(4);  // by base as read
-    RunLengthTable contig_ = RunLengthTable(2); // by base pair: a contig has no strand
+    RunLengthTable reads_, contig_;
 
-    static uint32_t pair_of(uint8_t base) { return std::min<uint32_t>(base, 3u - base); }
     static void count(RunLengthTable::Counts& n, uint8_t base, int len, const std::vector<RunObservation>& o) {
-        for (const auto& x : o) {
-            n[RunLengthTable::at(base, len, x.len)] += x.w[0];
-            n[RunLengthTable::at(3u - base, len, x.len)] += x.w[1];
-        }
+        for (const auto& x : o) n[RunLengthTable::at(base, len, x.len)] += x.weight;
     }
     static int median(const std::vector<RunObservation>& o) {
         uint64_t all = 0, acc = 0;
-        for (const auto& x : o) all += (uint64_t)x.w[0] + x.w[1];
-        for (const auto& x : o) if ((acc += (uint64_t)x.w[0] + x.w[1]) * 2ULL >= all) return x.len;
+        for (const auto& x : o) all += x.weight;
+        for (const auto& x : o) if ((acc += x.weight) * 2ULL >= all) return x.len;
         return o.back().len;
     }
 };

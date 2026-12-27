@@ -345,6 +345,9 @@ public:
         uint32_t raw_occ = 0;
     };
 
+    // Of a seed that more reads have the longest ones are enough where rarer seeds tell where a read is from.
+    uint32_t longest(const KeyEntry& e) const noexcept { return (uint32_t)std::min<uint64_t>(e.len, soft_keep); }
+
     struct RawRec {
         Key128 key;
         uint64_t hash = 0;
@@ -358,6 +361,7 @@ public:
     uint16_t tier0_max = 120;
     uint64_t med_occ = 20;
     uint64_t soft_keep = 128;
+    double seen_again = 1.0; // the share of a read's words of K runs that another read has too: that were read without an error
     bool sketch_dropped_ = false;
     uint64_t total_raw_seeds = 0;
     uint64_t total_kept_postings = 0;
@@ -709,8 +713,9 @@ public:
             const uint32_t step = std::max<uint32_t>(1u, N / 4096u);
             constexpr size_t kHistLen = 65536; // matches full uint16_t CMS counter range
             std::vector<uint64_t> hist(kHistLen, 0ULL);
+            uint64_t words = 0;
             std::vector<std::vector<uint64_t>> tl_hist((size_t)std::max(1, n_threads));
-            #pragma omp parallel num_threads(n_threads)
+            #pragma omp parallel num_threads(n_threads) reduction(+ : words)
             {
                 const int tid = omp_get_thread_num();
                 auto& lh = tl_hist[(size_t)tid];
@@ -723,6 +728,7 @@ public:
                     store.decode_rle(rid, rle);
                     sampled_words(rle.bases, [&](const Word& item) {
                         uint16_t c = cms.query(item.hash);
+                        ++words;
                         if (c >= 2u) lh[c]++;
                     });
                 }
@@ -735,6 +741,7 @@ public:
                 }
             }
             for (size_t c = 2; c < kHistLen; ++c) tot_ge2 += hist[c];
+            seen_again = (double)(tot_ge2 + 1) / (double)(words + 2);
             med_occ = 20;
             if (tot_ge2 > 0) {
                 uint64_t acc = 0;
@@ -843,7 +850,7 @@ public:
         for (const auto& m : store.meta) longest = std::max(longest, (size_t)m.len);
         postings.reserve((size_t)total_raw_seeds, store.size(), longest);
         std::vector<RawRec> buf, sorted_buf;
-        std::vector<uint64_t> pos_vals, neg_vals;
+        std::vector<uint64_t> thinned;
         constexpr uint64_t kMinLowCopyOcc = 4ULL; // ignore occ=2..3 shared random error k-mers on ultra-deep replicons
         constexpr uint64_t kLowCopyFracDen = 16ULL; // <1/16 (6.25%) solid occ>=4 low-copy seeds (ignores ~3% 1-SNP error cluster while protecting >=800 bp unique flanks)
         std::vector<uint32_t> raw_post_cnt(store.size(), 0u), kept_post_cnt(store.size(), 0u), low_copy_post_cnt(store.size(), 0u);
@@ -907,41 +914,22 @@ public:
                     if (occ <= keep_lim) {
                         for (size_t k = i; k < j; ++k) postings.push_back(sorted_buf[k].val);
                     } else {
-                        // Deterministic longest-first strand-balanced thinning (strict total order).
-                        pos_vals.clear();
-                        neg_vals.clear();
-                        for (size_t k = i; k < j; ++k) {
-                            uint64_t v = sorted_buf[k].val;
-                            uint32_t rid = unpack_rid(v);
-                            bool pneg = (unpack_ori(v) != 0) ^ store.is_flipped(rid);
-                            if (pneg) neg_vals.push_back(v); else pos_vals.push_back(v);
-                        }
-                        auto cmp_long = [&](uint64_t a, uint64_t b) {
-                            uint32_t la = store.meta[unpack_rid(a)].len;
-                            uint32_t lb = store.meta[unpack_rid(b)].len;
-                            if (la != lb) return la > lb;
-                            return a < b;
-                        };
-                        const size_t lim = (size_t)keep_lim;
-                        size_t tp = std::min(pos_vals.size(), lim / 2);
-                        size_t tn = std::min(neg_vals.size(), lim - tp);
-                        if (tp + tn < lim && pos_vals.size() > tp) tp = std::min(pos_vals.size(), lim - tn);
-                        if (pos_vals.size() > tp) {
-                            std::nth_element(pos_vals.begin(), pos_vals.begin() + (ptrdiff_t)tp, pos_vals.end(), cmp_long);
-                            pos_vals.resize(tp);
-                        }
-                        if (neg_vals.size() > tn) {
-                            std::nth_element(neg_vals.begin(), neg_vals.begin() + (ptrdiff_t)tn, neg_vals.end(), cmp_long);
-                            neg_vals.resize(tn);
-                        }
-                        pos_vals.insert(pos_vals.end(), neg_vals.begin(), neg_vals.end());
-                        std::sort(pos_vals.begin(), pos_vals.end());
-                        for (uint64_t v : pos_vals) postings.push_back(v);
+                        // The longest reads first (a strict total order).
+                        thinned.clear();
+                        for (size_t k = i; k < j; ++k) thinned.push_back(sorted_buf[k].val);
+                        const auto rest = thinned.begin() + (ptrdiff_t)keep_lim;
+                        std::nth_element(thinned.begin(), rest, thinned.end(), [&](uint64_t a, uint64_t b) {
+                            const uint32_t la = store.meta[unpack_rid(a)].len, lb = store.meta[unpack_rid(b)].len;
+                            return la != lb ? la > lb : a < b;
+                        });
+                        std::sort(thinned.begin(), rest);
+                        std::sort(rest, thinned.end());
+                        for (const uint64_t v : thinned) postings.push_back(v);
                     }
                     const uint32_t kept = (uint32_t)(postings.size() - beg);
                     if (occ > keep_lim) {
                         for (size_t k = i; k < j; ++k) ++raw_post_cnt[unpack_rid(sorted_buf[k].val)];
-                        for (size_t k = beg; k < postings.size(); ++k) ++kept_post_cnt[unpack_rid(postings[k])];
+                        for (size_t k = beg; k < beg + keep_lim; ++k) ++kept_post_cnt[unpack_rid(postings[k])];
                     } else {
                         for (size_t k = i; k < j; ++k) {
                             uint32_t rid = unpack_rid(sorted_buf[k].val);
